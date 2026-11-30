@@ -1,0 +1,125 @@
+### BEGIN Only needed for environment with more than one server_name
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  server_name www.-default-wordpress.example;
+  return 301 https://-default-wordpress.example$request_uri;
+}
+### END Only needed for environment with more than one server_name
+
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  server_name -default-wordpress.example;
+
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  {{root}}
+
+  {{nginx_access_log}}
+  {{nginx_error_log}}
+  {{settings}}
+
+  index index.php index.html;
+
+  ### BEGIN Includes global security headers and specific .well-known endpoints
+  include /etc/nginx/global_settings;
+  ### END Includes global security headers and specific .well-known endpoints
+
+  ### BEGIN Fix to improve app capabilities if needed
+  # add_header Cache-Control no-transform;
+  # client_max_body_size 256M;
+  ### END Fix to improve app capabilities if needed
+
+  ### BEGIN General .well-known handling for this proxy site
+  location /.well-known/ {
+    auth_basic off;
+    allow all;
+  }
+  ### END General .well-known handling for this proxy site
+
+  ### BEGIN Prevent PHP execution in uploads directory (Security Hardening)
+  location ~* ^/wp-content/uploads/.*\.php$ {
+    deny all;
+  }
+  ### END Prevent PHP execution in uploads directory
+
+  ### BEGIN WordPress Multisite Subdirectory Rewrites (uncomment to use MU Subdirectory)
+  # if (!-e $request_filename) {
+  #   rewrite /wp-admin$ $scheme://$host$uri/ permanent;
+  #   rewrite ^/[_0-9a-zA-Z-]+(/wp-.*) $1 last;
+  #   rewrite ^/[_0-9a-zA-Z-]+(/.*\.php)$ $1 last;
+  # }
+  ### END WordPress Multisite Subdirectory Rewrites
+
+  ### BEGIN Main Front Controller
+  location / {
+    try_files $uri $uri/ /index.php?$args;
+  }
+  ### END Main Front Controller
+
+  ### BEGIN Static Assets Processing & Caching
+  location ~* ^.+\.(css|js|jpg|jpeg|gif|png|ico|gz|svg|svgz|ttf|otf|woff|woff2|eot|mp4|ogg|ogv|webm|webp|zip|swf|map)$ {
+
+    # Subdirectory multisite static path (uncomment to use MU Subdirectory)
+    # rewrite ^/[_0-9a-zA-Z-]+(/wp-.*) $1 break;
+
+    # Re-include global security headers to avoid Nginx header inheritance wiping
+    include /etc/nginx/security_headers;
+
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Cache-Control "max-age=2592000, public, no-transform" always;
+
+    access_log off;
+    log_not_found off;
+    expires 30d;
+  }
+  ### END Static Assets Processing & Caching
+
+  ### BEGIN WP-Admin & Login PHP (Extended 1-hour timeout for heavy tasks/updates)
+  location ~* ^/(wp-admin/.*\.php|wp-login\.php)$ {
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_param HTTPS "on";
+    fastcgi_param SERVER_PORT 443;
+
+    fastcgi_read_timeout 3600;
+    fastcgi_send_timeout 3600;
+
+    fastcgi_pass 127.0.0.1:{{php_fpm_port}};
+    fastcgi_param PHP_VALUE "{{php_settings}}";
+  }
+  ### END WP-Admin & Login PHP
+
+  ### BEGIN General PHP Processing (5-minute timeout)
+  location ~ \.php$ {
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_param HTTPS "on";
+    fastcgi_param SERVER_PORT 443;
+
+	fastcgi_read_timeout 300;
+    fastcgi_send_timeout 300;
+
+    fastcgi_pass 127.0.0.1:{{php_fpm_port}};
+    fastcgi_param PHP_VALUE "{{php_settings}}";
+  }
+  ### END General PHP Processing
+
+}

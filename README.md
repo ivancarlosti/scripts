@@ -1,7 +1,7 @@
 # .scripts
 
-Collection of utility scripts for AWS infrastructure management, backup automation, Cloudflare email routing, OCI billing synchronization, Linux server setup and hardening, and read-only Linux/Windows system reporting.  
-**Version:** 4.17.0 | **Author:** Ivan Carlos | **License:** MIT
+Collection of utility scripts for AWS infrastructure management, backup automation, Cloudflare email routing, CloudPanel nginx vhost templates, OCI billing synchronization, Linux server setup and hardening, and read-only Linux/Windows system reporting.  
+**Version:** 4.18.1 | **Author:** Ivan Carlos | **License:** MIT
 
 ---
 
@@ -19,6 +19,7 @@ Collection of utility scripts for AWS infrastructure management, backup automati
 │   ├── aws-lambda.md                        # AWS Lambda functions & IAM policies
 │   ├── backup-scripts.md                    # Linux backup & monitoring scripts
 │   ├── cloudflare-worker.md                 # Cloudflare Workers for email routing
+│   ├── cloudpanel-nginx-vhost.md            # CloudPanel nginx vhost templates
 │   ├── computerinfo-scripts.md              # Linux & Windows system report scripts
 │   ├── linux-scripts.md                     # Linux server setup & hardening scripts
 │   └── oci-scripting.md                     # OCI billing sync script
@@ -28,6 +29,7 @@ Collection of utility scripts for AWS infrastructure management, backup automati
 ├── aws-lambda/                              # 7 Python Lambda functions + 8 IAM policies
 ├── backup-scripts/                          # 4 shell scripts for DB/web backup
 ├── cloudflare-worker/                       # 2 JS workers for email routing
+├── cloudpanel-nginx-vhost/                  # 4 nginx vhost templates for CloudPanel sites
 ├── computerinfo-scripts/                    # Linux & Windows system report scripts
 ├── linux-scripts/                           # 7 shell scripts for server setup & hardening
 └── oci-scripting/                           # 1 shell script for OCI billing sync
@@ -80,6 +82,23 @@ JavaScript Cloudflare Workers for **email routing** on domains using Cloudflare 
 | 2 | `worker-catch-all-and-administrative.js` | Forwards admin/security aliases; **catch-all** forwards everything else |
 
 📖 See **[docs/cloudflare-worker.md](docs/cloudflare-worker.md)** for deployment instructions, customization, and use cases.
+
+---
+
+### ⚙️ [`cloudpanel-nginx-vhost/`](cloudpanel-nginx-vhost/)
+
+Ready-to-use nginx vhost templates for sites hosted on **CloudPanel**. Every template keeps CloudPanel's `{{…}}` placeholders so CloudPanel can still render it, serves HTTPS over HTTP/2 and HTTP/3 (with QUIC), takes its security headers from `/etc/nginx/global_settings`, answers ACME `/.well-known/` challenges and caches static assets for 30 days.
+
+| # | Template | For |
+|---|----------|-----|
+| 1 | `default-static.example` | Static HTML sites and SPAs (optional `/index.html` fallback) |
+| 2 | `default-php.example` | Generic PHP applications behind PHP-FPM |
+| 3 | `default-wordpress.example` | WordPress/WooCommerce: uploads hardening, 1-hour admin timeouts, multisite rewrites |
+| 4 | `default-reverse.example` | Reverse proxies: WebSockets, SSE/streaming, 900 s timeouts |
+
+Paste a template into **Sites → *your site* → Vhost** in CloudPanel; it validates the syntax and reverts on error. The `global_settings` / `security_headers` includes they rely on are written by [`linux-scripts/cloudpanel-fix.sh`](linux-scripts/cloudpanel-fix.sh).
+
+📖 See **[docs/cloudpanel-nginx-vhost.md](docs/cloudpanel-nginx-vhost.md)** for the placeholder contract, per-directive reference, verification commands and troubleshooting.
 
 ---
 

@@ -1,0 +1,92 @@
+### BEGIN Only needed for environment with more than one server_name
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  server_name www.-default-reverse.example;
+  return 301 https://-default-reverse.example$request_uri;
+}
+### END Only needed for environment with more than one server_name
+
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  server_name -default-reverse.example;
+
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  {{root}}
+
+  {{nginx_access_log}}
+  {{nginx_error_log}}
+  {{settings}}
+
+  ### BEGIN Includes global security headers and specific .well-known endpoints
+  include /etc/nginx/global_settings;
+  ### END Includes global security headers and specific .well-known endpoints
+
+  ### BEGIN Fix to improve reversed app capabilities if needed
+  # add_header Cache-Control no-transform;
+  # client_max_body_size 256M;
+  ### END Fix to improve reversed app capabilities if needed
+
+  ### BEGIN General .well-known handling
+  location /.well-known/ {
+    auth_basic off;
+    allow all;
+    try_files $uri @reverse_proxy;
+  }
+  ### END General .well-known handling
+
+  ### BEGIN Main Front Controller
+  location / {
+    try_files $uri @reverse_proxy;
+  }
+  ### END Main Front Controller
+
+  ### BEGIN General Reverse Proxy Destination
+  location @reverse_proxy {
+    proxy_pass {{reverse_proxy_url}};
+    proxy_http_version 1.1;
+
+    # Standard Proxy Headers
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Server $host;
+
+    # WebSocket Support
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+
+    # Upstream SSL SNI support
+    proxy_ssl_server_name on;
+    proxy_ssl_name $host;
+    proxy_pass_request_headers on;
+
+    # Long Execution Timeouts
+    proxy_connect_timeout 900;
+    proxy_send_timeout 900;
+    proxy_read_timeout 900;
+
+    # Real-Time SSE & Streaming Fixes (uncomment them for SSE, Real-Time Streaming apps)
+    # proxy_buffering off;
+    # proxy_cache off;
+    # proxy_max_temp_file_size 0;
+    # chunked_transfer_encoding on;
+    # gzip off;
+  }
+  ### END General Reverse Proxy Destination
+
+}

@@ -1,0 +1,75 @@
+### BEGIN Only needed for environment with more than one server_name
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  server_name www.-default-static.example;
+  return 301 https://-default-static.example$request_uri;
+}
+### END Only needed for environment with more than one server_name
+
+server {
+  listen 443 quic;
+  listen 443 ssl;
+  listen [::]:443 quic;
+  listen [::]:443 ssl;
+  http2 on;
+  http3 on;
+  server_name -default-static.example;
+
+  {{ssl_certificate_key}}
+  {{ssl_certificate}}
+  {{root}}
+
+  {{nginx_access_log}}
+  {{nginx_error_log}}
+  {{settings}}
+
+  index index.html index.htm;
+
+  ### BEGIN Includes global security headers and specific .well-known endpoints
+  include /etc/nginx/global_settings;
+  ### END Includes global security headers and specific .well-known endpoints
+
+  ### BEGIN General .well-known handling
+  location /.well-known/ {
+    auth_basic off;
+    allow all;
+  }
+  ### END General .well-known handling
+
+  ### BEGIN Main Routing
+  location / {
+    # Standard static site behavior (returns 404 if file or directory does not exist):
+    try_files $uri $uri/ =404;
+
+    # FOR SPAs (React, Vue, Angular, Svelte) - Uncomment the line below & comment the one above:
+    # try_files $uri $uri/ /index.html;
+  }
+  ### END Main Routing
+
+  ### BEGIN Static Assets Processing & Caching
+  location ~* ^.+\.(css|js|jpg|jpeg|gif|png|ico|gz|svg|svgz|ttf|otf|woff|woff2|eot|mp4|ogg|ogv|webm|webp|zip|swf|map|html|htm)$ {
+    include /etc/nginx/security_headers;
+
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Cache-Control "max-age=2592000, public, no-transform" always;
+
+    access_log off;
+    log_not_found off;
+    expires 30d;
+  }
+  ### END Static Assets Processing & Caching
+
+  ### BEGIN Security: Explicitly block any accidental PHP file execution
+  location ~ \.php$ {
+    return 404;
+  }
+  ### END Security
+
+}
