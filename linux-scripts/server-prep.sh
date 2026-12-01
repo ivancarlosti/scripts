@@ -13,6 +13,7 @@ PACKAGES=(
     cron
     nano
     fail2ban
+    putty-tools
 )
 
 ########## Avoid interactive prompts (e.g. fail2ban, needrestart) ##########
