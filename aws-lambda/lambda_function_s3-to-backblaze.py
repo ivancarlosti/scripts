@@ -7,6 +7,20 @@ axios timeout, not configurable). So each invocation works within a time budget
 (~12 min), persists its progress to S3, and re-invokes itself asynchronously
 (InvocationType=Event) whenever work is left, returning to the caller in <1 s.
 
+Recursion detection: AWS classifies a function that invokes itself as a *recursive
+loop* and, by default (RecursiveLoop=Terminate), rejects the call after roughly 16
+chained invocations with RecursiveInvocationException - which a long backup job
+legitimately exceeds. The function must therefore be deployed with:
+
+    aws lambda put-function-recursion-config \
+        --function-name s3-to-backblaze --recursive-loop Allow
+
+Turning the AWS guardrail off is only acceptable because the chain is bounded in
+code: MAX_INVOCATIONS caps a job at 40 invocations (40 x max_seconds, ~8 h at
+720 s). Every stop is reported as status="stalled" with a stop_reason
+("max_invocations" | "recursive_loop_blocked" | "no_progress") and POSTed to
+notify_url when one is configured, so a truncated backup never ends silently.
+
 Invocation payload (sent by n8n):
 {
   "backblaze_key_id": "...",
@@ -49,6 +63,8 @@ metadata value goes through _ascii_metadata() (percent-encoding, reversible).
 Return value (fast, synchronous):
 {"status": "running" | "completed" | "stalled", "job_id": "...", "state": "s3://...",
  "ok": bool, "stats": {...}, "failures_sample": [...], "invocations": N,
+ # "stalled" only: why the chain ended before the queue was empty
+ "stop_reason": "max_invocations" | "recursive_loop_blocked" | "no_progress",
  "hardening": {"dry_run": false, "pending": 0, "unchanged": 12,
                "changes": [{"bucket": "b1", "changes": ["versioning: enabled",
                            "lifecycle: rule created (1 rule(s) in bucket)"]}],
@@ -56,7 +72,8 @@ Return value (fast, synchronous):
 
 Required permissions for the function role:
   s3:ListAllMyBuckets, s3:ListBucket, s3:GetObject on the source buckets,
-  s3:PutObject / s3:GetObject on the state bucket, lambda:InvokeFunction on itself,
+  s3:PutObject / s3:GetObject on the state bucket,
+  lambda:InvokeFunction on itself (scoped to the function ARN, not function:*),
   s3:GetBucketVersioning + s3:PutBucketVersioning      (hardening.versioning)
   s3:GetLifecycleConfiguration + s3:PutLifecycleConfiguration  (hardening.lifecycle)
 """
@@ -84,6 +101,10 @@ PART_SIZE = 64 * 1024 * 1024             # 64 MB per part
 MAX_PUT_SIZE = 5 * 1024 * 1024 * 1024    # put_object refuses objects larger than 5 GB
 STATE_PREFIX = "_backup-state/"
 MAX_FAILURES = 200                       # cap on the failure list kept in the checkpoint
+# Hard cap on the self-invocation chain. AWS's recursion detector trips at ~16
+# chained invocations, so the loop config is set to Allow (see the module
+# docstring) and this constant is what actually bounds a job: 40 x max_seconds.
+MAX_INVOCATIONS = 40
 METADATA_VALUE_LIMIT = 700               # keeps total user metadata under S3's 2 KB cap
 
 # Defaults for the lifecycle rule; identical to the console rule in the screenshot.
@@ -609,18 +630,79 @@ def _process(s3, b2, state, cfg, deadline):
 
 
 def _self_invoke(event, job_id):
-    """Hand the remaining work to a fresh invocation (async: returns immediately)."""
+    """Hand the remaining work to a fresh invocation (async: returns immediately).
+
+    Returns False when AWS refuses the call because the function still terminates
+    recursion (PutFunctionRecursionConfig RecursiveLoop=Terminate, the default): the
+    request fails with RecursiveInvocationException at ~16 chained invocations. That
+    is a configuration problem, not a backup failure, so it is logged together with
+    the command that fixes it and the caller gets a "stalled" result instead of an
+    error - the checkpoint stays resumable once the config is corrected.
+    """
     payload = dict(event)
     payload["job_id"] = job_id
     # "_function_name" is passed through on purpose: it overrides the environment
     # variable below so local tests can chain invocations without AWS.
     function_name = event.get("_function_name") or os.environ["AWS_LAMBDA_FUNCTION_NAME"]
-    boto3.client("lambda").invoke(
-        FunctionName=function_name,
-        InvocationType="Event",
-        Payload=json.dumps(payload).encode(),
-    )
+    try:
+        boto3.client("lambda").invoke(
+            FunctionName=function_name,
+            InvocationType="Event",
+            Payload=json.dumps(payload).encode(),
+        )
+    except ClientError as e:
+        code = e.response["Error"]["Code"]
+        if code != "RecursiveInvocationException":
+            raise
+        logger.error(
+            "job %s: AWS refused the self-invocation (%s) - the function still "
+            "terminates recursive loops; run: aws lambda "
+            "put-function-recursion-config --function-name %s --recursive-loop Allow",
+            job_id, code, function_name,
+        )
+        return False
     logger.info("job %s: self-invoked, remaining work continues asynchronously", job_id)
+    return True
+
+
+def _stop(s3, cfg, state, event, reason):
+    """End the chain with work left over, and say why.
+
+    "stalled" keeps the meaning it already had for callers ("not finished, nothing
+    more will happen"); stop_reason separates the causes. The result is POSTed to
+    notify_url as well, because a stopped backup otherwise looks like a quiet night.
+    """
+    state["stopped_at"] = _now_iso()
+    state["stop_reason"] = reason
+    _save_state(s3, cfg["state_bucket"], state)
+    logger.error(
+        "job %s stopped after %d invocation(s): %s "
+        "(copied=%d skipped=%d failed=%d, %d bucket(s) + %d key(s) left)",
+        state["job_id"], state["invocations"], reason,
+        state["stats"]["copied"], state["stats"]["skipped"], state["stats"]["failed"],
+        len(state["queue"]), len(state["pending"]),
+    )
+    result = _result(state, cfg["state_bucket"], "stalled")
+    result["stop_reason"] = reason
+    if event.get("notify_url"):
+        _notify(event["notify_url"], result)
+    return result
+
+
+def _hand_off(s3, cfg, state, event):
+    """Checkpoint, then continue the job in a fresh invocation.
+
+    This is the only place that chains invocations, so both guardrails live here:
+      * MAX_INVOCATIONS caps the chain length instead of the AWS detector doing it.
+      * A refused invocation ends the job as "stalled" rather than raising, so the
+        caller still gets a useful answer and the alert path (notify_url) fires.
+    """
+    if state["invocations"] >= MAX_INVOCATIONS:
+        return _stop(s3, cfg, state, event, "max_invocations")
+    _save_state(s3, cfg["state_bucket"], state)
+    if not _self_invoke(event, state["job_id"]):
+        return _stop(s3, cfg, state, event, "recursive_loop_blocked")
+    return _result(state, cfg["state_bucket"], "running")
 
 
 def _notify(url, body):
@@ -698,34 +780,36 @@ def lambda_handler(event, context):
         # n8n retried a job that already finished: report it, upload nothing again.
         return _result(state, cfg["state_bucket"], "completed")
 
+    # A stopped job is only resumed by an explicit external invocation (_stop never
+    # self-invokes), so a resume gets a fresh chain budget: without this the
+    # MAX_INVOCATIONS cap would be permanent for that job_id.
+    if state.get("stop_reason"):
+        state["resumed_at"] = _now_iso()
+        state.pop("stop_reason", None)
+        state["invocations"] = 0
+
     state["invocations"] += 1
 
     # Keep 15 s of headroom for the checkpoint write and the self-invocation call.
     remaining = context.get_remaining_time_in_millis() / 1000.0
     budget = min(cfg["max_seconds"], max(0.0, remaining - 15))
     if budget <= 0:
-        _save_state(s3, cfg["state_bucket"], state)
-        _self_invoke(event, job_id)
-        return _result(state, cfg["state_bucket"], "running")
+        return _hand_off(s3, cfg, state, event)
 
     # Reconciliation comes first: it is cheap and keeps new buckets protected
     # before the first byte is copied. Resumes from the checkpoint if interrupted.
     if _harden_step(s3, state, _mono() + budget):
-        _save_state(s3, cfg["state_bucket"], state)
-        _self_invoke(event, job_id)
-        return _result(state, cfg["state_bucket"], "running")
+        return _hand_off(s3, cfg, state, event)
 
     before = dict(state["stats"])
     more = _process(s3, b2, state, cfg, _mono() + budget)
 
     if more:
-        _save_state(s3, cfg["state_bucket"], state)
         if before == state["stats"] and state["invocations"] > 1:
             # No progress at all: do not chain invocations forever, report instead.
             logger.warning("job %s: no progress in this invocation, stopping the chain", job_id)
-            return _result(state, cfg["state_bucket"], "stalled")
-        _self_invoke(event, job_id)
-        return _result(state, cfg["state_bucket"], "running")
+            return _stop(s3, cfg, state, event, "no_progress")
+        return _hand_off(s3, cfg, state, event)
 
     # Everything copied (or skipped): close the job.
     state["done"] = True

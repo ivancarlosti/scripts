@@ -33,7 +33,7 @@
       "Sid": "SelfInvokeForContinuation",
       "Effect": "Allow",
       "Action": "lambda:InvokeFunction",
-      "Resource": "arn:aws:lambda:*:*:function:*"
+      "Resource": "arn:aws:lambda:*:*:function:s3-to-backblaze"
     },
     {
       "Sid": "HardenBucketVersioning",

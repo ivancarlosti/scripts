@@ -14,6 +14,7 @@ Collection of Python Lambda functions for AWS infrastructure management, cost tr
 | **Architecture** | arm64 or x86_64 (arm64 is cheaper) |
 | **Timeout** | 1 minute for most functions; **15 minutes** for `s3-to-backblaze` (must exceed `max_seconds`, default 720 s) |
 | **Permissions** | Attach the corresponding `lambda_policy_*.json` to the function's IAM role |
+| **Recursion config** | `RecursiveLoop=Allow` for `s3-to-backblaze` only — see [Recursion config](#recursion-config-required) |
 
 ---
 
@@ -90,6 +91,56 @@ Collection of Python Lambda functions for AWS infrastructure management, cost tr
 
 **Why it is chunked:** a full account copy does not fit in Lambda's 15-minute limit, and the n8n AWS Lambda node aborts the HTTP request after 300 s (hard-coded axios timeout, not configurable). Each invocation therefore works for a bounded time budget, checkpoints its progress to S3 and re-invokes itself asynchronously (`InvocationType=Event`), returning to the caller in under a second with `"status": "running"`.
 
+#### Recursion config (required)
+
+A function that invokes itself is a **recursive loop** as far as Lambda is concerned. With the
+default `RecursiveLoop=Terminate`, AWS rejects the async self-invocation with
+`RecursiveInvocationException` after ~16 chained invocations — about 3.2 h of work at
+`max_seconds: 720` — and every long backup ends up as a "recursive loop" alert. Allow it, and
+let the code bound the chain instead:
+
+```bash
+aws lambda put-function-recursion-config \
+  --function-name s3-to-backblaze --recursive-loop Allow
+
+# verify
+aws lambda get-function-recursion-config --function-name s3-to-backblaze
+# {"RecursiveLoop": "Allow"}
+```
+
+Equivalent console route: **Lambda → Functions → `s3-to-backblaze` → Configuration → Recursive
+loop detection → Edit → Allow recursive loops → Save**. Both routes write the same value through
+`PutFunctionRecursionConfig` (`PUT /2024-08-31/functions/<FunctionName>/recursion-config`,
+`RecursiveLoop: Allow | Terminate`, default `Terminate`), so use whichever is at hand — the CLI
+just leaves a copy-pasteable record. The setting is **per function** (there is no account-wide
+switch), so confirm you are editing `s3-to-backblaze` in the region it lives in. Verify with the
+`get-function-recursion-config` call above, or with a CloudTrail `PutFunctionRecursionConfig`
+event. It applies to future invocations only — an invocation AWS already dropped is not retried —
+and the `_backup-state/` checkpoint makes a restarted job cheap.
+
+> **It cannot be set from the n8n node.** `RecursiveLoop` is a function-level (control-plane)
+> setting; the AWS Lambda node only calls `Invoke` (data plane), so no payload field can change
+> it — unknown payload keys are ignored, and `_function_name` is a local-test seam only. Either
+> run the CLI command once, or call
+> `PUT https://lambda.<region>.amazonaws.com/2024-08-31/functions/s3-to-backblaze/recursion-config`
+> with `{"RecursiveLoop": "Allow"}` over SigV4 — that needs `lambda:PutFunctionRecursionConfig`,
+> which [`remotecall_policy_lambda.json`](../aws-lambda/remotecall_policy_lambda.json) does not
+> grant on purpose (the n8n user should not be able to reconfigure functions).
+
+| Guardrail | Effect |
+|-----------|--------|
+| `MAX_INVOCATIONS = 40` (code) | the job stops as `stalled` / `stop_reason: max_invocations` after 40 invocations — ≈8 h at the default budget |
+| `RecursiveInvocationException` (code) | if the config is ever set back to `Terminate`, the job stops as `stalled` / `recursive_loop_blocked` instead of failing, and the log line carries the command that fixes it |
+| `no_progress` (code) | an invocation that neither copies nor skips anything ends the chain |
+| `notify_url` | every stopped job is POSTed the `stalled` result, so a truncated backup is never silent |
+| resume | an external re-invocation of a stopped job resets the chain counter (`resumed_at`), so the cap is not permanent for that `job_id` |
+
+> **⚠️ `Allow` removes an AWS safety net.** It is acceptable here only because the chain is
+> capped in code. Never set it on a function whose recursion is bounded by nothing.
+>
+> With `Allow` in place, `RecursiveInvocationsDropped` stops being emitted: alarm on `Errors`
+> and on the `job ... stopped:` log line instead of on that metric.
+
 #### Event payload
 
 | Key | Required | Description |
@@ -135,7 +186,7 @@ Collection of Python Lambda functions for AWS infrastructure management, cost tr
 5. Copies objects **≥ 32 MB** with a multipart upload fed by 64 MB ranged GETs: memory stays flat and objects above `put_object`'s 5 GB limit are supported. Failed multipart uploads are aborted, never left as orphaned parts.
 6. Checkpoints after every listing page and every 50 objects; when the budget runs out it self-invokes and resumes from the checkpoint (no re-listing, no re-`HEAD` of already-processed keys).
 7. Records per-object failures (up to 200; the response keeps the first 5) and **never aborts the whole job** for one bad object — a new job retries them.
-8. Stops the chain with `"status": "stalled"` if an invocation makes no progress at all, instead of looping forever.
+8. Stops the chain with `"status": "stalled"` instead of looping forever, and says why in `stop_reason`: `no_progress` (an invocation copied and skipped nothing), `max_invocations` (the 40-invocation cap) or `recursive_loop_blocked` (AWS refused the self-invocation).
 
 #### Object metadata
 
@@ -178,6 +229,7 @@ Every invocation returns quickly; the real work continues asynchronously.
   "stats": {"copied": 1234, "skipped": 56, "failed": 0, "bytes": 123456789},
   "failures_sample": [],
   "invocations": 3,
+  "stop_reason": "max_invocations | recursive_loop_blocked | no_progress",
   "hardening": {
     "dry_run": false,
     "pending": 0,
@@ -189,7 +241,8 @@ Every invocation returns quickly; the real work continues asynchronously.
 ```
 
 - `ok: false` means the job finished but some objects still failed upstream of B2 — check `failures_sample` and run a new job to retry them.
-- `notify_url` receives this same object when the job completes.
+- `stop_reason` is present **only** when `status` is `"stalled"`: the checkpoint keeps the queue, so an external re-invocation resumes the same `job_id` where it stopped.
+- `notify_url` receives this same object when the job completes **or** stops.
 
 #### Function settings
 
@@ -213,7 +266,7 @@ Each Lambda function requires its corresponding policy attached to its execution
 | [`lambda_policy_dailyusage.json`](../aws-lambda/lambda_policy_dailyusage.json) | `dailyusage` | Full Cost Explorer read-only suite (`ce:Get*`) |
 | [`lambda_policy_monthlyusage.json`](../aws-lambda/lambda_policy_monthlyusage.json) | `monthlyusage` | Full Cost Explorer read-only suite (`ce:Get*`) |
 | [`lambda_policy_route53-bind.json`](../aws-lambda/lambda_policy_route53-bind.json) | `route53-bind` | `route53:ListHostedZones`, `route53:ListResourceRecordSets` |
-| [`lambda_policy_s3-to-backblaze.json`](../aws-lambda/lambda_policy_s3-to-backblaze.json) | `s3-to-backblaze` | `s3:ListAllMyBuckets`, `s3:GetBucketLocation`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectVersion`; `s3:PutObject` scoped to `arn:aws:s3:::*/_backup-state/*`; `lambda:InvokeFunction` (self-continuation); `s3:GetBucketVersioning` + `s3:PutBucketVersioning` and `s3:GetLifecycleConfiguration` + `s3:PutLifecycleConfiguration` for hardening |
+| [`lambda_policy_s3-to-backblaze.json`](../aws-lambda/lambda_policy_s3-to-backblaze.json) | `s3-to-backblaze` | `s3:ListAllMyBuckets`, `s3:GetBucketLocation`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectVersion`; `s3:PutObject` scoped to `arn:aws:s3:::*/_backup-state/*`; `lambda:InvokeFunction` (self-continuation, scoped to `arn:aws:lambda:*:*:function:s3-to-backblaze`); `s3:GetBucketVersioning` + `s3:PutBucketVersioning` and `s3:GetLifecycleConfiguration` + `s3:PutLifecycleConfiguration` for hardening |
 
 ---
 
@@ -233,7 +286,8 @@ To invoke Lambda functions from external services (e.g., n8n), create an IAM use
 - **Backup Alert:** Uses a 1-day lookback window to gather failed and expired job alerts.
 - **Billing / AddTag:** Both rely on the `Tenant` tag being present on resources for accurate grouping.
 - **Counting:** SKU map is hardcoded; unrecognized instance types are labeled `UNIDENTIFIED`.
-- **S3 → B2:** The backup role needs `lambda:InvokeFunction` on itself (self-continuation) and the function timeout must exceed `max_seconds`. Writes to the AWS account are limited to `s3:PutObject` under `*/_backup-state/*`; B2 writes are authorised by the B2 application key, not by this policy. `s3:GetObjectVersion` is granted but not used by the current code path (it copies the latest version of each key) — remove it if you prefer a tighter policy, and narrow `lambda:InvokeFunction` from `arn:aws:lambda:*:*:function:*` to the function's own ARN.
+- **S3 → B2:** The backup role needs `lambda:InvokeFunction` on itself (self-continuation) and the function timeout must exceed `max_seconds`. Writes to the AWS account are limited to `s3:PutObject` under `*/_backup-state/*`; B2 writes are authorised by the B2 application key, not by this policy. `s3:GetObjectVersion` is granted but not used by the current code path (it copies the latest version of each key) — remove it if you prefer a tighter policy. `lambda:InvokeFunction` is scoped to `arn:aws:lambda:*:*:function:s3-to-backblaze` (append `:*` if you ever invoke a qualified version or alias).
+- **S3 → B2 recursion:** because the function invokes itself, it must be deployed with `RecursiveLoop=Allow` — otherwise AWS drops the chain after ~16 invocations (≈3.2 h at the default budget) and the account gets a "recursive loop" alert. `MAX_INVOCATIONS = 40` in the code, not the platform, is what bounds the job: see [Recursion config](#recursion-config-required).
 - **S3 → B2 credentials:** the B2 keys travel in the event payload of every self-invocation (Lambda keeps the payload of asynchronous invocations while retrying) and are **never** written to the checkpoint. Use a dedicated B2 application key scoped to the destination bucket, rotate it periodically, and inject it from n8n credentials rather than hard-coding it in the workflow.
 
 ---
