@@ -106,6 +106,12 @@ hard-killed by Lambda in the middle of an object.
   Called out in the docs with an `aws s3 ls` check.
 - **No IAM change:** `list_objects_v2` on B2 is authorised by the B2 key, not by the AWS
   policy; `lambda_policy_s3-to-backblaze.json` stays as it is.
+- **No manual version bumps:** `manifest.json` is the repository's version marker and the shared
+  release pipeline (`semantic-release/stamp-version.mjs`) is its only writer — it audits the tree
+  against the newest tag and stamps the next version itself. The `4.20.0` bump from the previous
+  plan made that audit fail on every push, so it is reverted in
+  `chore(version): sync files with v4.19.1` and the pipeline now picks the version up from the
+  commit history (`feat` → minor).
 - **Operational follow-up (outside the repo):** `aws lambda get-function-recursion-config
   --function-name s3-to-backblaze` must return `{"RecursiveLoop": "Allow"}` — otherwise the
   kickoff stops immediately as `stalled` / `recursive_loop_blocked`. In n8n keep
