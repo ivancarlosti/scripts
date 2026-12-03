@@ -1,3 +1,10 @@
+# [4.21.0](https://github.com/ivancarlosti/scripts/compare/v4.20.0...v4.21.0) (2026-12-03)
+
+
+### Features
+
+* **aws-lambda:** purge B2 copies N days after the source key is deleted ([dcf054c](https://github.com/ivancarlosti/scripts/commit/dcf054cbb912de1d52efd82d1a552db1955b710a))
+
 # [4.20.0](https://github.com/ivancarlosti/scripts/compare/v4.19.1...v4.20.0) (2026-12-03)
 
 
