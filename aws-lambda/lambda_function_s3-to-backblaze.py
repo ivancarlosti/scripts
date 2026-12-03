@@ -25,8 +25,9 @@ legitimately exceeds. The function must therefore be deployed with:
 Turning the AWS guardrail off is only acceptable because the chain is bounded in
 code: MAX_INVOCATIONS caps a job at 40 invocations (40 x max_seconds, ~8 h at
 720 s). Every stop is reported as status="stalled" with a stop_reason
-("max_invocations" | "recursive_loop_blocked" | "no_progress") and POSTed to
-notify_url when one is configured, so a truncated backup never ends silently.
+("max_invocations" | "recursive_loop_blocked" | "no_progress" |
+"purge_cap_exceeded") and POSTed to notify_url when one is configured, so a
+truncated backup never ends silently.
 
 Invocation payload (sent by n8n). The call that starts a job copies nothing: it
 returns {"status": "running", ...} immediately and the chain does the work, so the
@@ -63,12 +64,31 @@ tests and tiny accounts).
     "exclude_buckets": ["legacy-*"],    # glob patterns, matched with fnmatch
     "include_excluded_buckets": false   # false: reuse the backup "exclude_buckets" list
   }
+
+  # OPTIONAL: delete B2 copies X days after the key disappears from S3 (omit = never delete)
+  "retention": {
+    "enabled": true,                    # REQUIRED: default false, this switch deletes data
+    "days": 30,                         # grace period, counted from the first run that missed it
+    "dry_run": false,                   # true: report what would be deleted, delete nothing
+    "max_purge": 500                    # above this many expired copies nothing is deleted
+  }
 }
 
 Hardening runs once per job (once per day, since n8n starts a new job each run), before
 any object is copied, and is a no-op on buckets that already conform. It is idempotent:
 every action is read -> compare -> write-if-needed -> read back to verify. A failure on
 one bucket is recorded in the report and never aborts the backup.
+
+Retention is the opposite direction: it deletes from the destination, and it is the only
+path in this function that destroys data. Every run compares the source page it already
+lists with the destination index it already builds, so the moment a key disappears is
+recorded for free in a per-bucket "graveyard" next to the checkpoints
+(_backup-state/retention/<bucket>.json). A copy is deleted only after the key has been
+missing on MIN_CONFIRMATIONS (2) different days and is at least "days" old, and only after
+one HeadObject confirms it is still gone from the source - a stale graveyard (two jobs
+racing on the same file) can therefore never delete a live key. Above "max_purge" expired
+copies nothing is deleted: the chain stops with stop_reason="purge_cap_exceeded" instead of
+mass-deleting, and a bucket whose last listing saw zero keys is never purged at all.
 
 Latin characters: object KEYS are UTF-8 and copy fine, but S3 user metadata is
 transmitted as HTTP headers and botocore rejects anything outside US-ASCII, so every
@@ -79,11 +99,18 @@ invocations, so no call ever waits long enough for n8n's 300 s ceiling):
 {"status": "running" | "completed" | "stalled", "job_id": "...", "state": "s3://...",
  "ok": bool, "stats": {...}, "failures_sample": [...], "invocations": N,
  # "stalled" only: why the chain ended before the queue was empty
- "stop_reason": "max_invocations" | "recursive_loop_blocked" | "no_progress",
+ "stop_reason": "max_invocations" | "recursive_loop_blocked" | "no_progress"
+              | "purge_cap_exceeded",
  "hardening": {"dry_run": false, "pending": 0, "unchanged": 12,
                "changes": [{"bucket": "b1", "changes": ["versioning: enabled",
                            "lifecycle: rule created (1 rule(s) in bucket)"]}],
-               "errors": [{"bucket": "b2", "code": "InvalidBucketState", "error": "..."}]}}
+               "errors": [{"bucket": "b2", "code": "InvalidBucketState", "error": "..."}]},
+ # "retention" only when the block is enabled (capped=True <=> stalled/purge_cap_exceeded)
+ "retention": {"days": 30, "dry_run": false, "max_purge": 500, "capped": false,
+               "tracked": 12, "expired": 0, "purged": 0, "would_purge": 0,
+               "resurrected": 0, "pending": 0,
+               "skipped": [{"bucket": "b3", "reason": "no_destination_index"}],
+               "errors": [{"bucket": "b1", "key": "aws/b1/x.log", "code": "AccessDenied"}]}}
 
 Required permissions for the function role:
   s3:ListAllMyBuckets, s3:ListBucket, s3:GetObject on the source buckets,
@@ -91,11 +118,22 @@ Required permissions for the function role:
   lambda:InvokeFunction on itself (scoped to the function ARN, not function:*),
   s3:GetBucketVersioning + s3:PutBucketVersioning      (hardening.versioning)
   s3:GetLifecycleConfiguration + s3:PutLifecycleConfiguration  (hardening.lifecycle)
+Retention needs nothing new: the source HEAD is s3:GetObject (already granted) and the
+graveyard lives under _backup-state/, covered by the state bucket permissions.
 
 Required capabilities of the Backblaze application key (these are B2 capabilities,
 not IAM): listFiles to list the destination prefix, readFiles if the HEAD fallback
-runs, writeFiles to upload. A multi-bucket key must allow at least the dest_prefix
-that is being listed, otherwise the listing is denied.
+runs, writeFiles to upload, deleteFiles for retention (without it every delete is
+recorded as an error and nothing is removed). A multi-bucket key must allow at least
+the dest_prefix that is being listed, otherwise the listing is denied.
+
+A key with deleteFiles can destroy the backup it protects, which was not true before
+retention existed: scope that key to dest_bucket (and dest_prefix) and keep it in a
+separate, dedicated application key. DeleteObjects is requested first and degrades to
+one DeleteObject per key, because B2's S3 API does not document the former. Deleting a
+version frees the data only when B2 is not keeping older versions: set a lifecycle rule
+on the destination bucket ("daysFromHidingToDeleting") to reclaim the space, since this
+function cannot create one there (native B2 API only).
 """
 
 import fnmatch
@@ -107,7 +145,8 @@ import re
 import time
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from bisect import bisect_right
+from datetime import date, datetime, timezone
 from urllib.parse import quote
 
 import boto3
@@ -159,6 +198,25 @@ HARDEN_KEYS = {
     "exclude_buckets",
     "include_excluded_buckets",
 }
+
+# Destination retention: the graveyard lives next to the job checkpoints, one file
+# per source bucket. It is the only place that knows WHEN a key disappeared, which
+# is what makes a grace period possible at all.
+RETENTION_PREFIX = f"{STATE_PREFIX}retention/"
+RETENTION_VERSION = 1
+# An entry must have been missing on this many different days before its copy may
+# be deleted: one truncated, denied or empty listing must never remove a backup.
+MIN_CONFIRMATIONS = 2
+# Per-job cap on deletions. Above it nothing is deleted and the chain stops with
+# stop_reason="purge_cap_exceeded": a bootstrap purge of a bucket that was pruned
+# before retention existed must be a decision, not a side effect. The operator can
+# raise it for one run with "retention": {"max_purge": N} - no redeploy.
+MAX_PURGE_PER_JOB = 500
+# Keys per multi-object DELETE. B2's S3 API does not document DeleteObjects, so an
+# unsupported answer degrades to one DeleteObject per key (idempotent, so a retry
+# never fails on an already-deleted key).
+PURGE_BATCH = 1000
+RETENTION_KEYS = {"enabled", "days", "dry_run", "max_purge"}
 
 _BOTO_CFG = Config(
     retries={"max_attempts": 5, "mode": "standard"},
@@ -273,6 +331,80 @@ def _parse_hardening(raw):
         logger.warning("hardening enabled but nothing to enforce; treating it as disabled")
         cfg["enabled"] = False
     return cfg
+
+
+# --------------------------------------------------------------------------- #
+# Retention: parse the payload block and build its state machine
+# --------------------------------------------------------------------------- #
+def _parse_retention(raw):
+    """Normalise the optional 'retention' block. Absent -> disabled (old behaviour).
+
+    Deliberately unlike _parse_hardening in two ways, because this switch deletes
+    data: 'enabled' defaults to False (so an empty "retention": {} cannot arm it)
+    and the integers reject booleans (bool is an int, so True would become day 1).
+    """
+    if not raw:
+        return {"enabled": False}
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("'retention' must be an object (or true)")
+    unknown = set(raw) - RETENTION_KEYS
+    if unknown:
+        logger.warning("ignoring unknown retention keys: %s", sorted(unknown))
+
+    days = raw.get("days", 30)
+    if isinstance(days, bool):
+        raise ValueError("'retention.days' must be an integer number of days")
+    days = int(days)
+    if days < 0:
+        raise ValueError("'retention.days' must be >= 0")
+    max_purge = raw.get("max_purge", MAX_PURGE_PER_JOB)
+    if isinstance(max_purge, bool):
+        raise ValueError("'retention.max_purge' must be an integer")
+    max_purge = int(max_purge)
+    if max_purge < 1:
+        raise ValueError("'retention.max_purge' must be >= 1")
+
+    cfg = {
+        "enabled": raw.get("enabled") is True,
+        "days": days,
+        "dry_run": bool(raw.get("dry_run", False)),
+        "max_purge": max_purge,
+    }
+    if not cfg["enabled"]:
+        logger.info("retention block present but not enabled; no copy will be deleted")
+    return cfg
+
+
+def _new_retention_state(cfg, buckets):
+    """Purge state machine: plan (count only) -> purge (delete) -> done."""
+    r = cfg["retention"]
+    if not r.get("enabled"):
+        return {"pending": [], "report": None}
+    return {
+        "cfg": dict(r),
+        "phase": "plan",
+        # The policy the plan was built for: changing days/max_purge/dry_run between
+        # invocations (a deliberate operator action) invalidates it.
+        "plan_cfg": {
+            "days": r["days"], "dry_run": r["dry_run"], "max_purge": r["max_purge"],
+        },
+        "plan_pending": list(buckets),   # graveyards not counted yet
+        "planned": {},                   # bucket -> expired count (only when > 0)
+        "capped": False,
+        "pending": [],                   # buckets to purge, filled by the plan phase
+        "report": {
+            "dry_run": r["dry_run"],
+            "tracked": 0,
+            "expired": 0,
+            "purged": 0,
+            "would_purge": 0,
+            "resurrected": 0,
+            "skipped": [],
+            "errors": [],
+        },
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -485,7 +617,11 @@ def _new_state(job_id, cfg, all_buckets):
         "updated_at": _now_iso(),
         "dest_bucket": cfg["dest_bucket"],
         "dest_prefix": cfg["dest_prefix"],
-        # Work queue: [{"bucket": name, "token": continuation_token_or_null}, ...]
+        # Scope of this job. Retention only ever touches what this job backs up
+        # (and a resumed checkpoint from an older version may not have this key).
+        "buckets": buckets,
+        # Work queue: [{"bucket": name, "token": continuation_token_or_null,
+        #               "last_key": last source key of the last listed page}, ...]
         "queue": [{"bucket": b, "token": None} for b in buckets],
         # Keys already listed from the current page but not copied yet, so a
         # resumed invocation never has to re-list (and re-HEAD) them.
@@ -495,6 +631,7 @@ def _new_state(job_id, cfg, all_buckets):
         "invocations": 0,
         "done": False,
         "hardening": _new_hardening_state(cfg, buckets, all_buckets),
+        "retention": _new_retention_state(cfg, buckets),
     }
 
 
@@ -576,6 +713,495 @@ def _dest_index(b2, dest_bucket, dest_prefix, deadline):
         token = resp.get("NextContinuationToken")
         if not resp.get("IsTruncated") or not token:
             return index
+
+# --------------------------------------------------------------------------- #
+# Retention: the graveyard (one file per source bucket, next to the checkpoints)
+# --------------------------------------------------------------------------- #
+def _retention_key(bucket):
+    return f"{RETENTION_PREFIX}{bucket}.json"
+
+
+def _new_graveyard(bucket, cfg):
+    return {
+        "version": RETENTION_VERSION,
+        "source_bucket": bucket,
+        "dest_bucket": cfg["dest_bucket"],
+        "dest_prefix": cfg["dest_prefix"],
+        # Non-marker keys seen by the last COMPLETED listing of this bucket. 0 means
+        # "the bucket looked empty", which never justifies a purge (see _retention_purge).
+        "source_keys": None,
+        "updated_at": None,
+        "entries": {},
+    }
+
+
+def _load_graveyard(s3, cfg, bucket):
+    """One bucket's graveyard; None when the file belongs to another layout.
+
+    A file written for a different destination bucket/prefix/version is not an
+    error: its keys point at copies this job is not looking at, so it is left
+    untouched and the bucket is reported as skipped.
+    """
+    key = _retention_key(bucket)
+    try:
+        obj = s3.get_object(Bucket=cfg["state_bucket"], Key=key)
+        data = json.loads(obj["Body"].read())
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound"):
+            return _new_graveyard(bucket, cfg)
+        raise
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != RETENTION_VERSION
+        or data.get("dest_bucket") != cfg["dest_bucket"]
+        or data.get("dest_prefix") != cfg["dest_prefix"]
+        or not isinstance(data.get("entries"), dict)
+    ):
+        logger.warning("retention: s3://%s/%s was written for another layout; leaving it alone",
+                       cfg["state_bucket"], key)
+        return None
+    return data
+
+
+def _save_graveyard(s3, cfg, bucket, graveyard):
+    graveyard["updated_at"] = _now_iso()
+    s3.put_object(
+        Bucket=cfg["state_bucket"],
+        Key=_retention_key(bucket),
+        Body=json.dumps(graveyard, separators=(",", ":")).encode(),
+        ContentType="application/json",
+    )
+
+
+def _persist_graveyard(s3, cfg, bucket, graveyard, report):
+    """Save one graveyard; a failure is reported, never fatal.
+
+    Losing a save only delays a purge (the key is tombstoned again on the next page
+    or run), while aborting the invocation would abort the backup with it.
+    """
+    try:
+        _save_graveyard(s3, cfg, bucket, graveyard)
+        return True
+    except ClientError as e:
+        report["errors"].append({
+            "bucket": bucket, "code": e.response.get("Error", {}).get("Code", ""),
+        })
+        logger.error("retention %s: cannot save the graveyard: %s", bucket, e)
+        return False
+
+
+def _tombstone(graveyard, dest_key, size, today):
+    """Record that dest_key was absent from the source listing today.
+
+    date_runs counts *different days*, not runs: a job resumed later on the same day
+    must not count as a second confirmation. first_missing is never moved, otherwise
+    a key that keeps being missing would never expire. Returns True when the entry
+    changed, so the caller can keep the file and the page cursor in step.
+    """
+    entries = graveyard["entries"]
+    entry = entries.get(dest_key)
+    if entry is None:
+        entries[dest_key] = {
+            "first_missing": today, "date_runs": 1, "size": size,
+        }
+        return True
+    changed = False
+    if entry.get("first_missing") != today:
+        entry["date_runs"] = int(entry.get("date_runs", 1)) + 1
+        changed = True
+    if entry.get("size") != size:
+        entry["size"] = size          # last size seen, reported only
+        changed = True
+    return changed
+
+
+def _untombstone(graveyard, dest_key):
+    """The key is in the source again: keep the copy and forget the entry."""
+    return graveyard["entries"].pop(dest_key, None) is not None
+
+
+def _skip_once(report, bucket, reason):
+    """Note that a bucket was skipped, once: the diff runs on every page."""
+    if not any(s.get("bucket") == bucket for s in report["skipped"]):
+        report["skipped"].append({"bucket": bucket, "reason": reason})
+
+
+# --------------------------------------------------------------------------- #
+# Retention: detect disappeared keys while the page is already in memory
+# --------------------------------------------------------------------------- #
+def _diff_page(dest_prefix, keys, index, pos, contents, graveyard, today):
+    """Tombstone/un-tombstone one source page against the destination index.
+
+    Both sides are in full destination-key order: 'keys' is list(index) (ascending,
+    the order ListObjectsV2 returns) and each source key is prefixed with the SAME
+    constant dest_prefix, which preserves ordering. That is deliberate - it needs no
+    second sorted list and no per-key re-lookup, and the graveyard ends up storing
+    exactly the key a DELETE takes (a source-relative key would delete a key that
+    does not exist, which S3 reports as success).
+
+    pos is the cursor into 'keys', carried across pages and, through
+    current["last_key"] + bisect_right, across invocations. Returns
+    (pos, last non-marker source key of the page, number of entries changed).
+    """
+    last_src = None
+    changed = 0
+    for obj in contents:
+        key = obj["Key"]
+        if key.endswith("/"):          # zero-byte folder marker, never copied
+            continue
+        last_src = key
+        dest_key = f"{dest_prefix}{key}"
+        while pos < len(keys) and keys[pos] < dest_key:
+            if not keys[pos].endswith("/"):     # ignore destination folder markers
+                if _tombstone(graveyard, keys[pos], index[keys[pos]][0], today):
+                    changed += 1
+            pos += 1
+        if pos < len(keys) and keys[pos] == dest_key:
+            if _untombstone(graveyard, dest_key):
+                changed += 1
+            pos += 1
+    return pos, last_src, changed
+
+
+def _diff_tail(keys, index, pos, graveyard, today):
+    """Everything after a bucket's last source key is missing from the source too."""
+    changed = 0
+    while pos < len(keys):
+        if not keys[pos].endswith("/"):
+            if _tombstone(graveyard, keys[pos], index[keys[pos]][0], today):
+                changed += 1
+        pos += 1
+    return pos, changed
+
+
+def _graveyard_for(s3, cfg, bucket, graveyards, report):
+    """Lazily load (once per invocation) one bucket's graveyard."""
+    if bucket not in graveyards:
+        try:
+            graveyards[bucket] = _load_graveyard(s3, cfg, bucket)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            report["errors"].append({"bucket": bucket, "code": code, "error": str(e)[:300]})
+            logger.error("retention %s: cannot read the graveyard: %s (code=%s)",
+                         bucket, e, code)
+            graveyards[bucket] = None
+        if graveyards[bucket] is None:
+            _skip_once(report, bucket, "layout_changed")
+    return graveyards[bucket]
+
+
+# --------------------------------------------------------------------------- #
+# Retention: delete expired copies from B2
+# --------------------------------------------------------------------------- #
+def _source_key_of(dest_prefix, bucket, dest_key):
+    """Inverse of the copy key layout; None when the entry does not match it."""
+    head = f"{dest_prefix}{bucket}/"
+    if not dest_key.startswith(head) or len(dest_key) == len(head):
+        return None
+    return dest_key[len(head):]
+
+
+def _source_alive(s3, bucket, key):
+    """True when the key is still in the source bucket (one HEAD).
+
+    Only a 404 counts as gone: a 403 or a network error keeps the copy, so every
+    failure of this feature leans towards "did not delete".
+    """
+    try:
+        s3.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return False
+        if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+            return False
+        raise
+
+
+def _delete_one_by_one(b2, dest_bucket, chunk):
+    """One DeleteObject per key; (deleted, errors). A 404 is already deleted."""
+    deleted, errors = [], []
+    for key in chunk:
+        try:
+            b2.delete_object(Bucket=dest_bucket, Key=key)
+            deleted.append(key)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            if code in ("404", "NoSuchKey", "NotFound"):
+                deleted.append(key)
+                continue
+            errors.append({"key": key, "code": code, "error": str(e)[:200]})
+    return deleted, errors
+
+
+def _delete_chunk(b2, dest_bucket, chunk):
+    """Delete up to PURGE_BATCH keys; returns (deleted keys, errors).
+
+    DeleteObjects first, then one DeleteObject per key when B2 answers that it does
+    not implement the multi-object form: its S3-compatible API is partial and the
+    operation is not documented, so both paths have to work. With Quiet only
+    failures come back, hence "everything that is not in Errors is deleted".
+    """
+    try:
+        resp = b2.delete_objects(
+            Bucket=dest_bucket,
+            Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
+        )
+    except (ClientError, NotImplementedError) as e:
+        code = ""
+        if isinstance(e, ClientError):
+            code = e.response.get("Error", {}).get("Code", "")
+        logger.warning(
+            "multi-object delete not available on %s (%s); deleting one key at a time",
+            dest_bucket, code or type(e).__name__,
+        )
+        return _delete_one_by_one(b2, dest_bucket, chunk)
+    failures = resp.get("Errors") or []
+    failed = {f.get("Key") for f in failures if f.get("Key")}
+    deleted = [k for k in chunk if k not in failed]
+    errors = [
+        {"key": f.get("Key"), "code": f.get("Code", ""), "error": str(f.get("Message", ""))[:200]}
+        for f in failures
+    ]
+    return deleted, errors
+
+
+def _expired_keys(graveyard, r, today):
+    """Destination keys whose grace period is over, in destination-key order."""
+    out = []
+    for dest_key, entry in graveyard["entries"].items():
+        if int(entry.get("date_runs", 1)) < MIN_CONFIRMATIONS:
+            continue
+        try:
+            missing_since = date.fromisoformat(str(entry.get("first_missing")))
+        except (TypeError, ValueError):
+            continue          # hand-edited or corrupt entry: never act on it
+        if (today - missing_since).days >= r["days"]:
+            out.append(dest_key)
+    return sorted(out)
+
+
+def _purge_keys(s3, b2, cfg, bucket, graveyard, keys, r, report, deadline):
+    """Delete the copies of *keys*. Returns (purged, changed, complete).
+
+    Every candidate gets one source HEAD first. That is what makes a stale graveyard
+    harmless: two chains can race on the same file (no conditional write on S3), so a
+    lost update can resurrect an entry for a key that exists - and that key must never
+    lose its copy. 'complete' is False only when the budget ran out; the entries stay
+    tracked, and the next invocation redoes them (deletes are idempotent).
+    """
+    purged = changed = 0
+    batch = []
+    for dest_key in keys:
+        if _mono() >= deadline:
+            return purged, changed, False
+        source_key = _source_key_of(cfg["dest_prefix"], bucket, dest_key)
+        if source_key is None:
+            # Written for another layout (e.g. dest_prefix changed without moving the
+            # copies): dropping the entry is the only safe action.
+            graveyard["entries"].pop(dest_key, None)
+            changed += 1
+            report["errors"].append(
+                {"bucket": bucket, "key": dest_key, "code": "BadGraveyardKey"}
+            )
+            logger.error("retention: %s does not match the key layout of %s; dropping it",
+                         dest_key, bucket)
+            continue
+        try:
+            alive = _source_alive(s3, bucket, source_key)
+        except ClientError as e:
+            report["errors"].append({
+                "bucket": bucket, "key": dest_key,
+                "code": e.response.get("Error", {}).get("Code", ""),
+            })
+            logger.error("retention %s: cannot HEAD %s: %s", bucket, source_key, e)
+            continue
+        if alive:
+            graveyard["entries"].pop(dest_key, None)
+            changed += 1
+            report["resurrected"] += 1
+            logger.warning("retention %s: %s is back in the source; keeping the copy",
+                           bucket, source_key)
+            continue
+        batch.append(dest_key)
+
+    if r["dry_run"]:
+        for dest_key in batch:
+            logger.info("retention (dry-run) %s: would delete %s", bucket, dest_key)
+        report["would_purge"] += len(batch)
+        return purged, changed, True
+
+    for start in range(0, len(batch), PURGE_BATCH):
+        if _mono() >= deadline:
+            return purged, changed, False
+        deleted, errors = _delete_chunk(b2, cfg["dest_bucket"], batch[start:start + PURGE_BATCH])
+        for dest_key in deleted:
+            graveyard["entries"].pop(dest_key, None)
+            purged += 1
+        changed += len(deleted)
+        for err in errors:
+            err["bucket"] = bucket
+            report["errors"].append(err)
+            logger.error("retention %s: deleting %s failed: %s",
+                         bucket, err.get("key"), err.get("code"))
+    return purged, changed, True
+
+
+def _retention_plan(s3, cfg, state, deadline):
+    """Count expired entries before deleting anything. False = plan complete.
+
+    A cap cannot be enforced while draining (bucket 1 would already be gone when
+    bucket 2 pushes the total over it), so the count comes first - and the count stops
+    as soon as it exceeds the cap, since in that case nothing is deleted anyway.
+    """
+    rs = state["retention"]
+    report, r = rs["report"], rs["cfg"]
+    today = datetime.now(timezone.utc).date()
+    while rs["plan_pending"]:
+        if _mono() >= deadline:
+            return "more"
+        bucket = rs["plan_pending"][0]
+        try:
+            graveyard = _load_graveyard(s3, cfg, bucket)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            report["errors"].append({"bucket": bucket, "code": code, "error": str(e)[:300]})
+            logger.error("retention %s: cannot read the graveyard: %s (code=%s)",
+                         bucket, e, code)
+            rs["plan_pending"].pop(0)
+            continue
+        rs["plan_pending"].pop(0)
+        if graveyard is None:
+            _skip_once(report, bucket, "layout_changed")
+            continue
+        expired = _expired_keys(graveyard, r, today)
+        report["tracked"] += len(graveyard["entries"])
+        report["expired"] += len(expired)
+        if expired:
+            rs["planned"][bucket] = len(expired)
+        if not r["dry_run"] and report["expired"] > r["max_purge"]:
+            rs["capped"] = True
+            logger.error(
+                "retention: at least %d expired cop(ies) exceed max_purge=%d; deleting "
+                "nothing (re-run with \"retention\": {\"max_purge\": N} to allow it)",
+                report["expired"], r["max_purge"],
+            )
+            return "capped"
+    rs["phase"] = "purge"
+    rs["pending"] = list(rs["planned"])
+    logger.info(
+        "retention: %d tracked key(s), %d expired, %d bucket(s) to purge (dry_run=%s)",
+        report["tracked"], report["expired"], len(rs["pending"]), r["dry_run"],
+    )
+    return False
+
+
+def _retention_purge(s3, b2, cfg, state, deadline):
+    """Delete expired copies, bucket by bucket. "more" = out of budget."""
+    rs = state["retention"]
+    report, r = rs["report"], rs["cfg"]
+    today = datetime.now(timezone.utc).date()
+    while rs["pending"]:
+        if _mono() >= deadline:
+            return "more"
+        bucket = rs["pending"][0]
+        try:
+            graveyard = _load_graveyard(s3, cfg, bucket)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            report["errors"].append({"bucket": bucket, "code": code, "error": str(e)[:300]})
+            logger.error("retention %s: cannot read the graveyard: %s (code=%s)",
+                         bucket, e, code)
+            rs["pending"].pop(0)
+            continue
+        if graveyard is None:
+            _skip_once(report, bucket, "layout_changed")
+            rs["pending"].pop(0)
+            continue
+        if not graveyard["entries"]:
+            rs["pending"].pop(0)
+            continue
+        if graveyard.get("source_keys") == 0:
+            # Every tracked key is "missing" because the bucket itself was emptied or
+            # re-created: purging here would delete the whole backup. A human decides
+            # this one (delete the graveyard file to allow it).
+            _skip_once(report, bucket, "empty_source_bucket")
+            logger.error(
+                "retention %s: the last listing saw 0 source keys but %d cop(ies) are "
+                "tracked; refusing to purge (check the bucket, then delete s3://%s/%s)",
+                bucket, len(graveyard["entries"]), cfg["state_bucket"],
+                _retention_key(bucket),
+            )
+            rs["pending"].pop(0)
+            continue
+
+        keys = _expired_keys(graveyard, r, today)
+        purged, changed, complete = _purge_keys(
+            s3, b2, cfg, bucket, graveyard, keys, r, report, deadline
+        )
+        report["purged"] += purged
+        if changed and not r["dry_run"]:
+            _persist_graveyard(s3, cfg, bucket, graveyard, report)
+        if not complete:
+            return "more"
+        rs["pending"].pop(0)
+        logger.info("retention %s: %d expired, %d deleted", bucket, len(keys), purged)
+    return False
+
+
+def _purge_step(s3, b2, cfg, state, deadline):
+    """Run the retention state machine.
+
+    False = nothing left, "more" = out of budget (hand off), "capped" = the cap was
+    exceeded and nothing was deleted (the caller stops the chain with a stop_reason).
+    """
+    rs = state.get("retention") or {}
+    if not rs.get("report"):
+        return False
+    if rs.get("phase") == "done":
+        return False
+    current = cfg["retention"]
+    if not current.get("enabled"):
+        # Disarmed between invocations: delete nothing, keep the tracking data.
+        logger.warning("retention: disabled in this invocation; no copy will be deleted")
+        return False
+    # The policy of THIS invocation wins over the one stored in the checkpoint: that
+    # is what lets an operator raise max_purge (or test with days: 1) and simply
+    # invoke the same job_id again.
+    r = rs["cfg"]
+    r.update({
+        "days": current["days"],
+        "dry_run": current["dry_run"],
+        "max_purge": current["max_purge"],
+    })
+    want = {"days": r["days"], "dry_run": r["dry_run"], "max_purge": r["max_purge"]}
+    if rs.get("plan_cfg") != want:
+        # The policy changed between invocations - typically the operator raised
+        # max_purge after a cap stall. Count again instead of acting on the old plan.
+        logger.info("retention: policy changed since the plan was built; counting again")
+        rs["plan_cfg"] = want
+        rs["phase"] = "plan"
+        rs["plan_pending"] = list(state.get("buckets") or [])
+        rs["planned"] = {}
+        rs["pending"] = []
+        rs["capped"] = False
+        rs["report"].update({"tracked": 0, "expired": 0})
+    if rs["phase"] == "plan":
+        outcome = _retention_plan(s3, cfg, state, deadline)
+        if outcome:
+            return outcome
+    outcome = _retention_purge(s3, b2, cfg, state, deadline)
+    if outcome == "more":
+        return "more"
+    rs["phase"] = "done"
+    report = rs["report"]
+    logger.info(
+        "retention finished: %d tracked, %d expired, %d deleted (%d in dry-run), "
+        "%d resurrected, %d error(s), %d bucket(s) skipped",
+        report["tracked"], report["expired"], report["purged"], report["would_purge"],
+        report["resurrected"], len(report["errors"]), len(report["skipped"]),
+    )
+    return False
 
 
 def _ascii_metadata(value, limit=METADATA_VALUE_LIMIT):
@@ -690,7 +1316,15 @@ def _process(s3, b2, state, cfg, deadline):
     dest_bucket = state["dest_bucket"]
     prefix = state["dest_prefix"]
     verify = cfg["verify"]
-    indexes = {}                 # bucket -> {dest_key: (size, etag)} or None (=no index)
+    # bucket -> (index, list(index)) or None (=no index). The sorted list is built
+    # once per bucket per invocation so the retention diff only moves a cursor.
+    indexes = {}
+    positions = {}               # bucket -> cursor into list(index)
+    graveyards = {}              # bucket -> graveyard dict or None (loaded lazily)
+    retention = cfg["retention"]
+    diff_buckets = set(state.get("buckets") or []) if retention["enabled"] else set()
+    report = (state.get("retention") or {}).get("report")
+    today = datetime.now(timezone.utc).date().isoformat()
     since_save = 0
 
     while True:
@@ -760,7 +1394,7 @@ def _process(s3, b2, state, cfg, deadline):
             # Built once per invocation and bucket: rebuilding it for every page
             # would cost more than the HEADs it replaces.
             try:
-                indexes[bucket] = _dest_index(b2, dest_bucket, dest_prefix, deadline)
+                index = _dest_index(b2, dest_bucket, dest_prefix, deadline)
             except ClientError as e:
                 # Typically a key without listFiles, or a prefix outside its scope.
                 # Degrade to the per-object HEAD path, which reports the same problem
@@ -769,8 +1403,12 @@ def _process(s3, b2, state, cfg, deadline):
                     "cannot list %s on B2 (%s); falling back to one HEAD per object",
                     dest_prefix, e.response.get("Error", {}).get("Code"),
                 )
-                indexes[bucket] = None
-        index = indexes[bucket]
+                index = None
+            # list(index) is ascending (ListObjectsV2 order) and built once, so the
+            # retention diff below moves a cursor instead of re-sorting per page.
+            indexes[bucket] = (index, list(index)) if index is not None else None
+        built = indexes[bucket]
+        index = built[0] if built else None
 
         pending, skipped = [], 0
         for obj in contents:
@@ -795,11 +1433,53 @@ def _process(s3, b2, state, cfg, deadline):
         state["pending"] = pending
         state["stats"]["skipped"] += skipped
 
-        if resp.get("IsTruncated") and resp.get("NextContinuationToken"):
-            current["token"] = resp["NextContinuationToken"]
-        else:
+        finished = not (resp.get("IsTruncated") and resp.get("NextContinuationToken"))
+        if bucket in diff_buckets:
+            current["seen"] = int(current.get("seen", 0)) + sum(
+                1 for o in contents if not o["Key"].endswith("/")
+            )
+            if built is None:
+                # No index (denied, or above MAX_INDEX_KEYS): nothing can be compared,
+                # so nothing is tombstoned - and therefore nothing is purged here.
+                _skip_once(report, bucket, "no_destination_index")
+            else:
+                if positions.get(bucket) is None:
+                    # Resumed invocation: rebuild the cursor from the last key the
+                    # previous one diffed (persisted in the checkpoint).
+                    positions[bucket] = bisect_right(
+                        built[1], f"{dest_prefix}{current.get('last_key') or ''}"
+                    )
+                graveyard = _graveyard_for(s3, cfg, bucket, graveyards, report)
+                if graveyard is not None:
+                    previous = current.get("last_key")
+                    positions[bucket], last_src, changed = _diff_page(
+                        dest_prefix, built[1], built[0], positions[bucket],
+                        contents, graveyard, today,
+                    )
+                    if last_src is not None:
+                        current["last_key"] = last_src
+                    if finished:
+                        positions[bucket], tail_changed = _diff_tail(
+                            built[1], built[0], positions[bucket], graveyard, today
+                        )
+                        changed += tail_changed
+                        # 0 here means the whole bucket looked empty, which forbids a
+                        # purge until a listing sees a key again (see _retention_purge).
+                        graveyard["source_keys"] = current["seen"]
+                    if changed or finished:
+                        # Saved per page, not every N pages: the cursor below is
+                        # persisted in the same checkpoint, so a resumed invocation
+                        # that starts after last_key must never miss these entries.
+                        if not _persist_graveyard(s3, cfg, bucket, graveyard, report):
+                            # Not on S3 yet: move the cursor back so the next
+                            # invocation redoes this page instead of skipping it.
+                            current["last_key"] = previous
+
+        if finished:
             current["token"] = None
             state["queue"].pop(0)      # bucket fully listed
+        else:
+            current["token"] = resp["NextContinuationToken"]
         _save_state(s3, cfg["state_bucket"], state)
         logger.info(
             "listed %d key(s) from %s: %d to copy, %d already on B2 (buckets left in queue: %d)",
@@ -910,6 +1590,27 @@ def _result(state, state_bucket, status):
         "failures_sample": state["failures"][:5],
         "invocations": state["invocations"],
     }
+    rs = state.get("retention") or {}
+    if rs.get("report"):
+        r, report = rs["cfg"], rs["report"]
+        out["retention"] = {
+            "days": r["days"],
+            "dry_run": r["dry_run"],
+            "max_purge": r["max_purge"],
+            # True <=> the cap was hit: nothing was deleted and the job stalled.
+            "capped": bool(rs.get("capped")),
+            "tracked": report["tracked"],
+            "expired": report["expired"],
+            "purged": report["purged"],
+            # dry-run only: what would have been deleted.
+            "would_purge": report["would_purge"],
+            # Entries dropped because the key reappeared before its grace period ended.
+            "resurrected": report["resurrected"],
+            # Buckets still to purge (0 = this part of the job is finished).
+            "pending": len(rs.get("pending") or []) + len(rs.get("plan_pending") or []),
+            "skipped": report["skipped"],
+            "errors": report["errors"],
+        }
     hs = state.get("hardening") or {}
     if hs.get("report"):
         report = hs["report"]
@@ -951,6 +1652,7 @@ def lambda_handler(event, context):
         "sync_seconds": int(event.get("sync_seconds", SYNC_BUDGET)),
         "verify": verify,
         "hardening": _parse_hardening(event.get("hardening")),
+        "retention": _parse_retention(event.get("retention")),
     }
     s3, b2 = _clients(event)
 
@@ -984,6 +1686,21 @@ def lambda_handler(event, context):
         state["invocations"] = 0
 
     state["invocations"] += 1
+
+    # Retention enabled after this job was created (or a checkpoint written by an
+    # older version): give it a state machine, scoped to the buckets this job knows.
+    if cfg["retention"]["enabled"] and not (state.get("retention") or {}).get("report"):
+        scope = state.get("buckets") or [b["bucket"] for b in state.get("queue") or []]
+        state["buckets"] = scope
+        state["retention"] = _new_retention_state(cfg, scope)
+
+    if cfg["retention"]["enabled"]:
+        logger.info(
+            "job %s: retention: delete copies %d day(s) after the key disappears from "
+            "the source (dry_run=%s, max_purge=%d, scope=%d bucket(s))",
+            job_id, cfg["retention"]["days"], cfg["retention"]["dry_run"],
+            cfg["retention"]["max_purge"], len(state.get("buckets") or []),
+        )
 
     # Kickoff: the call that starts a job answers immediately. A caller that waits
     # for results (n8n's default) aborts at 300 s, while one chunk of work costs
@@ -1030,6 +1747,15 @@ def lambda_handler(event, context):
             logger.warning("job %s: no progress in this invocation, stopping the chain", job_id)
             return _stop(s3, cfg, state, event, "no_progress")
         return _hand_off(s3, cfg, state, event)
+
+    # The queue is empty: prune the destination copies whose grace period is over.
+    # Only here, after _process has diffed every page of every bucket, so the plan
+    # always sees today's tombstones. Resumable and idempotent like the rest.
+    purge = _purge_step(s3, b2, cfg, state, deadline)
+    if purge == "more":
+        return _hand_off(s3, cfg, state, event)
+    if purge == "capped":
+        return _stop(s3, cfg, state, event, "purge_cap_exceeded")
 
     # Everything copied (or skipped): close the job.
     state["done"] = True

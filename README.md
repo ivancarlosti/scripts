@@ -51,7 +51,7 @@ Python Lambda functions (runtime 3.13+) for AWS account management, invoked by *
 | 4 | `dailyusage` | Daily AWS cost breakdown by tenant and usage type via Cost Explorer |
 | 5 | `monthlyusage` | Monthly AWS cost breakdown by tenant and service via Cost Explorer |
 | 6 | `route53-bind` | Exports all Route53 hosted zones as BIND zone file format |
-| 7 | `s3-to-backblaze` | Chunked, resumable copy of all S3 buckets to Backblaze B2, with incremental skips and optional versioning/lifecycle hardening |
+| 7 | `s3-to-backblaze` | Chunked, resumable copy of all S3 buckets to Backblaze B2, with incremental skips, optional versioning/lifecycle hardening and optional destination retention (delete a B2 copy N days after the key disappears from S3) |
 
 📖 See **[docs/aws-lambda.md](docs/aws-lambda.md)** for full function details, IAM policy mappings, and remote invocation setup.
 
