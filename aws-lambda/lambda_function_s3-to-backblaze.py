@@ -3,9 +3,16 @@ S3 -> Backblaze B2 backup, chunked across Lambda invocations.
 
 Why this shape: a single 25-minute invocation does not fit inside Lambda's execution
 limit, and n8n's AWS Lambda node aborts the HTTP request after 300 s (hard-coded
-axios timeout, not configurable). So each invocation works within a time budget
-(~12 min), persists its progress to S3, and re-invokes itself asynchronously
-(InvocationType=Event) whenever work is left, returning to the caller in <1 s.
+axios timeout, not configurable) when it waits for results. So the call that starts
+a job is a *kickoff*: it writes the checkpoint, re-invokes itself asynchronously
+(InvocationType=Event) and answers in well under a second. Every chained invocation
+then works for a bounded time budget (~12 min, max_seconds), persists its progress
+to S3 and hands the rest to the next invocation.
+
+Copying is incremental: the destination prefix of each source bucket is listed with
+ListObjectsV2 (one call per 1 000 keys) and the result is compared with the source
+page, instead of one HeadObject per key. With "verify": "etag" the comparison also
+covers content for single-part objects, so a same-size rewrite is copied again.
 
 Recursion detection: AWS classifies a function that invokes itself as a *recursive
 loop* and, by default (RecursiveLoop=Terminate), rejects the call after roughly 16
@@ -21,7 +28,11 @@ code: MAX_INVOCATIONS caps a job at 40 invocations (40 x max_seconds, ~8 h at
 ("max_invocations" | "recursive_loop_blocked" | "no_progress") and POSTed to
 notify_url when one is configured, so a truncated backup never ends silently.
 
-Invocation payload (sent by n8n):
+Invocation payload (sent by n8n). The call that starts a job copies nothing: it
+returns {"status": "running", ...} immediately and the chain does the work, so the
+caller never waits for a 720 s budget it cannot outlive. Set "sync_start": true to
+work inside the caller's own invocation (bounded by "sync_seconds", useful for
+tests and tiny accounts).
 {
   "backblaze_key_id": "...",
   "backblaze_key": "...",
@@ -30,9 +41,12 @@ Invocation payload (sent by n8n):
   "state_bucket": "my-state-bucket",    # S3 bucket in the same account, holds checkpoints
   "exclude_buckets": ["temp-bucket"],
   "dest_prefix": "",                    # optional key prefix on the destination
-  "max_seconds": 720,                   # time budget per invocation (default 720)
+  "max_seconds": 720,                   # time budget per chained invocation (default 720)
+  "sync_start": false,                  # true: also copy in the caller's invocation
+  "sync_seconds": 240,                  # cap for sync_start, must stay under 300 s
+  "verify": "size",                     # "size" (default) or "etag" (content-aware)
   "notify_url": "https://n8n.../webhook/backup-done",  # optional: POSTed when finished
-  "job_id": "...",                      # set by the function itself on self-invocation
+  "job_id": "...",                      # optional and stable: makes retries idempotent
 
   # OPTIONAL: reconcile bucket settings before copying (omit = no change in behaviour)
   "hardening": {
@@ -60,7 +74,8 @@ Latin characters: object KEYS are UTF-8 and copy fine, but S3 user metadata is
 transmitted as HTTP headers and botocore rejects anything outside US-ASCII, so every
 metadata value goes through _ascii_metadata() (percent-encoding, reversible).
 
-Return value (fast, synchronous):
+Return value (fast, synchronous - the time budget is spent in chained async
+invocations, so no call ever waits long enough for n8n's 300 s ceiling):
 {"status": "running" | "completed" | "stalled", "job_id": "...", "state": "s3://...",
  "ok": bool, "stats": {...}, "failures_sample": [...], "invocations": N,
  # "stalled" only: why the chain ended before the queue was empty
@@ -76,6 +91,11 @@ Required permissions for the function role:
   lambda:InvokeFunction on itself (scoped to the function ARN, not function:*),
   s3:GetBucketVersioning + s3:PutBucketVersioning      (hardening.versioning)
   s3:GetLifecycleConfiguration + s3:PutLifecycleConfiguration  (hardening.lifecycle)
+
+Required capabilities of the Backblaze application key (these are B2 capabilities,
+not IAM): listFiles to list the destination prefix, readFiles if the HEAD fallback
+runs, writeFiles to upload. A multi-bucket key must allow at least the dest_prefix
+that is being listed, otherwise the listing is denied.
 """
 
 import fnmatch
@@ -83,6 +103,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import urllib.request
 import uuid
@@ -106,6 +127,21 @@ MAX_FAILURES = 200                       # cap on the failure list kept in the c
 # docstring) and this constant is what actually bounds a job: 40 x max_seconds.
 MAX_INVOCATIONS = 40
 METADATA_VALUE_LIMIT = 700               # keeps total user metadata under S3's 2 KB cap
+# n8n aborts the Invoke request at 300 s whatever the function does, so a caller
+# that asks to do work synchronously ("sync_start") gets a budget that cannot
+# outlive that timeout. The default kickoff path spends no budget at all.
+SYNC_BUDGET = 240
+# Upper bound for the destination index of one bucket (~40 MB at this size, values
+# are (size, etag) tuples). Bigger buckets fall back to one HeadObject per key
+# instead of risking an out-of-memory invocation.
+MAX_INDEX_KEYS = 250_000
+# An object that cannot be transferred inside one invocation budget is retried by
+# later invocations; after this many attempts it is recorded as a failure so the
+# job can still finish instead of chasing one object for 40 invocations.
+MAX_REQUEUES = 3
+# Job ids end up in S3 keys (and in the self-invocation payload), so a caller
+# supplied one is validated instead of trusted.
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 # Defaults for the lifecycle rule; identical to the console rule in the screenshot.
 HARDEN_RULE_DEFAULTS = {
@@ -463,7 +499,11 @@ def _new_state(job_id, cfg, all_buckets):
 
 
 def _dest_exists(b2, bucket, key, size):
-    """True when the destination already holds an object of the same size."""
+    """True when the destination already holds an object of the same size.
+
+    Fallback only: used when the destination index cannot be built (a bucket above
+    MAX_INDEX_KEYS or a listing that does not fit in the invocation budget).
+    """
     try:
         head = b2.head_object(Bucket=bucket, Key=key)
         return head.get("ContentLength") == size
@@ -471,6 +511,71 @@ def _dest_exists(b2, bucket, key, size):
         if e.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
             return False
         raise
+
+
+def _comparable_etag(etag):
+    """Lower-cased MD5 when the ETag is a plain single-part digest, else None.
+
+    A multipart ETag ends in "-<parts>" and S3 and B2 compute it differently, so
+    those can only be compared by size. Quoted and unquoted forms both occur.
+    """
+    value = (etag or "").strip().strip('"').lower()
+    if len(value) == 32 and all(c in "0123456789abcdef" for c in value):
+        return value
+    return None
+
+
+def _should_skip(entry, size, etag, verify):
+    """True when the destination copy of this key is already good enough.
+
+    'entry' is (size, etag) from _dest_index, or None when the key is absent.
+    "size" (default) skips on equal length; "etag" also compares content when both
+    sides expose a single-part MD5, so a same-size rewrite is copied again.
+    """
+    if entry is None:
+        return False
+    dest_size, dest_etag = entry
+    if dest_size != size:
+        return False
+    if verify == "etag":
+        source_md5, dest_md5 = _comparable_etag(etag), _comparable_etag(dest_etag)
+        if source_md5 and dest_md5 and source_md5 != dest_md5:
+            return False
+    return True
+
+
+def _dest_index(b2, dest_bucket, dest_prefix, deadline):
+    """{key: (size, etag)} for one destination prefix, or None when unusable.
+
+    One ListObjectsV2 per 1 000 keys replaces one HeadObject per key, which is what
+    makes a daily incremental run cheap: a 100 000-object bucket costs 100 list
+    calls instead of 100 000 HEADs - and the same again for every retried job.
+    None means "no index available": the caller falls back to _dest_exists.
+    """
+    index = {}
+    token = None
+    while True:
+        if _mono() >= deadline:
+            logger.warning(
+                "destination listing for %s did not fit in the budget; "
+                "falling back to one HEAD per object", dest_prefix,
+            )
+            return None
+        kwargs = {"Bucket": dest_bucket, "Prefix": dest_prefix, "MaxKeys": 1000}
+        if token:
+            kwargs["ContinuationToken"] = token
+        resp = b2.list_objects_v2(**kwargs)
+        for obj in resp.get("Contents", []):
+            if len(index) >= MAX_INDEX_KEYS:
+                logger.warning(
+                    "destination prefix %s holds more than %d key(s); "
+                    "falling back to one HEAD per object", dest_prefix, MAX_INDEX_KEYS,
+                )
+                return None
+            index[obj["Key"]] = (obj.get("Size"), obj.get("ETag"))
+        token = resp.get("NextContinuationToken")
+        if not resp.get("IsTruncated") or not token:
+            return index
 
 
 def _ascii_metadata(value, limit=METADATA_VALUE_LIMIT):
@@ -491,12 +596,18 @@ def _ascii_metadata(value, limit=METADATA_VALUE_LIMIT):
     return encoded or "-"
 
 
-def _copy_object(s3, b2, src_bucket, key, size, dest_bucket, dest_key, metadata):
-    """Copy one object with bounded memory.
+def _copy_object(s3, b2, src_bucket, key, size, dest_bucket, dest_key, metadata, deadline):
+    """Copy one object with bounded memory: "copied" or "requeued".
 
     Small objects: single get_object + put_object.
     Large objects: multipart upload fed by ranged GETs, so RAM usage stays flat
     and files above put_object's 5 GB limit work too.
+
+    "requeued" means the invocation budget ran out mid-transfer: the multipart
+    upload is aborted (no orphaned parts) and the object stays at the head of the
+    pending queue for the next invocation. Without that check a single slow object
+    could overrun the budget and get the whole invocation killed by Lambda,
+    breaking the chain and losing the hand-off.
     """
     if size >= MULTIPART_THRESHOLD:
         mpu = b2.create_multipart_upload(
@@ -509,6 +620,15 @@ def _copy_object(s3, b2, src_bucket, key, size, dest_bucket, dest_key, metadata)
         parts, offset, number = [], 0, 1
         try:
             while offset < size:
+                if _mono() >= deadline:
+                    b2.abort_multipart_upload(
+                        Bucket=dest_bucket, Key=dest_key, UploadId=upload_id
+                    )
+                    logger.info(
+                        "budget exhausted while copying %s/%s; requeued for the next invocation",
+                        src_bucket, key,
+                    )
+                    return "requeued"
                 end = min(offset + PART_SIZE, size) - 1
                 chunk = s3.get_object(
                     Bucket=src_bucket, Key=key, Range=f"bytes={offset}-{end}"
@@ -561,23 +681,29 @@ def _record_failure(state, bucket, key, err):
 
 
 def _process(s3, b2, state, cfg, deadline):
-    """Drain the work queue until the deadline. Returns True if work is left."""
+    """Drain the work queue until the deadline.
+
+    Returns "done" when the queue is empty, "more" when work is left, and
+    "requeued" when the budget ran out in the middle of one object - that object is
+    still pending, so the caller must hand off without calling it "no progress".
+    """
     dest_bucket = state["dest_bucket"]
     prefix = state["dest_prefix"]
+    verify = cfg["verify"]
+    indexes = {}                 # bucket -> {dest_key: (size, etag)} or None (=no index)
     since_save = 0
 
     while True:
-        # The clock is checked between objects, never in the middle of a copy.
         if _mono() >= deadline:
-            return True
+            return "more"
 
         if state["pending"]:
             item = state["pending"][0]
             key, size = item["Key"], item["Size"]
-            if key.endswith("/"):          # zero-byte folder marker
+            if key.endswith("/"):      # zero-byte folder marker (old checkpoints only)
                 state["pending"].pop(0)
                 continue
-            dest_key = f"{prefix}{item['bucket']}/{key}" if prefix else f"{item['bucket']}/{key}"
+            dest_key = f"{prefix}{item['bucket']}/{key}"
             metadata = {
                 # percent-encoded on purpose: S3 metadata must be US-ASCII
                 "original-bucket": _ascii_metadata(item["bucket"]),
@@ -585,16 +711,31 @@ def _process(s3, b2, state, cfg, deadline):
                 "original-key-encoding": "percent",
                 "backup-time": _now_iso(),
             }
+            requeued = False
             try:
-                # Incremental behaviour: same key and same size already on B2 -> skip.
-                if _dest_exists(b2, dest_bucket, dest_key, size):
-                    state["stats"]["skipped"] += 1
-                else:
-                    _copy_object(s3, b2, item["bucket"], key, size, dest_bucket, dest_key, metadata)
+                requeued = _copy_object(
+                    s3, b2, item["bucket"], key, size, dest_bucket, dest_key,
+                    metadata, deadline,
+                ) == "requeued"
+                if not requeued:
                     state["stats"]["copied"] += 1
                     state["stats"]["bytes"] += size
             except Exception as e:  # noqa: BLE001 - one bad object must not stop the job
                 _record_failure(state, item["bucket"], key, e)
+
+            if requeued:
+                item["requeues"] = int(item.get("requeues", 0)) + 1
+                if item["requeues"] >= MAX_REQUEUES:
+                    # It will never fit in one budget: report it and move on so the
+                    # job can finish instead of chasing one object forever.
+                    _record_failure(
+                        state, item["bucket"], key,
+                        f"object of {size} bytes does not fit in one invocation budget",
+                    )
+                    state["pending"].pop(0)
+                    continue
+                return "requeued"
+
             state["pending"].pop(0)
             since_save += 1
             if since_save >= 50:
@@ -603,7 +744,7 @@ def _process(s3, b2, state, cfg, deadline):
             continue
 
         if not state["queue"]:
-            return False                   # nothing left to do
+            return "done"              # nothing left to do
 
         # No pending page: list the next page of the bucket at the head of the queue.
         current = state["queue"][0]
@@ -612,19 +753,57 @@ def _process(s3, b2, state, cfg, deadline):
         if current.get("token"):
             kwargs["ContinuationToken"] = current["token"]
         resp = s3.list_objects_v2(**kwargs)
-        state["pending"] = [
-            {"bucket": bucket, "Key": o["Key"], "Size": o["Size"]}
-            for o in resp.get("Contents", [])
-        ]
+        contents = resp.get("Contents", [])
+
+        dest_prefix = f"{prefix}{bucket}/"
+        if bucket not in indexes:
+            # Built once per invocation and bucket: rebuilding it for every page
+            # would cost more than the HEADs it replaces.
+            try:
+                indexes[bucket] = _dest_index(b2, dest_bucket, dest_prefix, deadline)
+            except ClientError as e:
+                # Typically a key without listFiles, or a prefix outside its scope.
+                # Degrade to the per-object HEAD path, which reports the same problem
+                # per object instead of killing the invocation silently.
+                logger.error(
+                    "cannot list %s on B2 (%s); falling back to one HEAD per object",
+                    dest_prefix, e.response.get("Error", {}).get("Code"),
+                )
+                indexes[bucket] = None
+        index = indexes[bucket]
+
+        pending, skipped = [], 0
+        for obj in contents:
+            key = obj["Key"]
+            if key.endswith("/"):      # zero-byte folder marker
+                continue
+            dest_key = f"{dest_prefix}{key}"
+            if index is None:
+                # No index for this bucket: one HEAD per key, as before.
+                try:
+                    exists = _dest_exists(b2, dest_bucket, dest_key, obj["Size"])
+                except ClientError as e:
+                    _record_failure(state, bucket, key, e)
+                    continue
+                if exists:
+                    skipped += 1
+                    continue
+            elif _should_skip(index.get(dest_key), obj["Size"], obj.get("ETag"), verify):
+                skipped += 1
+                continue
+            pending.append({"bucket": bucket, "Key": key, "Size": obj["Size"]})
+        state["pending"] = pending
+        state["stats"]["skipped"] += skipped
+
         if resp.get("IsTruncated") and resp.get("NextContinuationToken"):
             current["token"] = resp["NextContinuationToken"]
         else:
             current["token"] = None
-            state["queue"].pop(0)          # bucket fully listed
+            state["queue"].pop(0)      # bucket fully listed
         _save_state(s3, cfg["state_bucket"], state)
         logger.info(
-            "listed %d key(s) from %s (buckets left in queue: %d)",
-            len(state["pending"]), bucket, len(state["queue"]),
+            "listed %d key(s) from %s: %d to copy, %d already on B2 (buckets left in queue: %d)",
+            len(contents), bucket, len(pending), skipped, len(state["queue"]),
         )
         since_save = 0
 
@@ -758,21 +937,37 @@ def lambda_handler(event, context):
     if missing:
         raise ValueError(f"missing required parameters: {missing}")
 
+    verify = str(event.get("verify", "size")).lower()
+    if verify not in ("size", "etag"):
+        raise ValueError("'verify' must be 'size' or 'etag'")
+
     cfg = {
         "state_bucket": event["state_bucket"],
         "dest_bucket": event["dest_bucket"],
         "dest_prefix": event.get("dest_prefix", ""),
         "exclude_buckets": event.get("exclude_buckets", []),
         "max_seconds": int(event.get("max_seconds", 720)),
+        "sync_start": bool(event.get("sync_start", False)),
+        "sync_seconds": int(event.get("sync_seconds", SYNC_BUDGET)),
+        "verify": verify,
         "hardening": _parse_hardening(event.get("hardening")),
     }
     s3, b2 = _clients(event)
 
     job_id = event.get("job_id")
+    if job_id:
+        job_id = str(job_id)
+        if not JOB_ID_RE.match(job_id):
+            raise ValueError(
+                "'job_id' must be 1-80 characters of A-Z, a-z, 0-9, dot, dash or underscore"
+            )
     state = _load_state(s3, cfg["state_bucket"], job_id) if job_id else None
-    if state is None:
+    fresh = state is None
+    if fresh:
         # First invocation of a new job: enumerate buckets once, queue hardening too.
-        job_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+        # A caller-supplied job_id is kept so that a retried n8n execution resumes
+        # this job instead of starting a second, concurrent copy of the account.
+        job_id = job_id or f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
         all_buckets = [b["Name"] for b in s3.list_buckets()["Buckets"]]
         state = _new_state(job_id, cfg, all_buckets)
         _save_state(s3, cfg["state_bucket"], state)
@@ -790,21 +985,46 @@ def lambda_handler(event, context):
 
     state["invocations"] += 1
 
+    # Kickoff: the call that starts a job answers immediately. A caller that waits
+    # for results (n8n's default) aborts at 300 s, while one chunk of work costs
+    # max_seconds (720 by default), so the work goes to an async invocation and this
+    # call only writes the checkpoint. "sync_start": true opts out for small jobs.
+    if fresh and not cfg["sync_start"]:
+        logger.info(
+            "job %s: kickoff, %d bucket(s) queued, work continues asynchronously",
+            job_id, len(state["queue"]),
+        )
+        return _hand_off(s3, cfg, state, event)
+
     # Keep 15 s of headroom for the checkpoint write and the self-invocation call.
     remaining = context.get_remaining_time_in_millis() / 1000.0
-    budget = min(cfg["max_seconds"], max(0.0, remaining - 15))
+    budget = cfg["max_seconds"]
+    if cfg["sync_start"]:
+        # A synchronous start must finish before the caller's 300 s axios timeout.
+        budget = min(budget, cfg["sync_seconds"])
+    budget = min(budget, max(0.0, remaining - 15))
     if budget <= 0:
         return _hand_off(s3, cfg, state, event)
 
+    # One deadline for the whole invocation: hardening and copying share it. Two
+    # separate deadlines meant hardening could add its own budget on top and the
+    # invocation got killed by Lambda in the middle of an object.
+    deadline = _mono() + budget
+
     # Reconciliation comes first: it is cheap and keeps new buckets protected
     # before the first byte is copied. Resumes from the checkpoint if interrupted.
-    if _harden_step(s3, state, _mono() + budget):
+    if _harden_step(s3, state, deadline):
         return _hand_off(s3, cfg, state, event)
 
     before = dict(state["stats"])
-    more = _process(s3, b2, state, cfg, _mono() + budget)
+    outcome = _process(s3, b2, state, cfg, deadline)
 
-    if more:
+    if outcome == "requeued":
+        # The budget ran out inside one object, which is still pending: that is a
+        # budget event, not a stalled job. MAX_REQUEUES / MAX_INVOCATIONS bound it.
+        return _hand_off(s3, cfg, state, event)
+
+    if outcome == "more":
         if before == state["stats"] and state["invocations"] > 1:
             # No progress at all: do not chain invocations forever, report instead.
             logger.warning("job %s: no progress in this invocation, stopping the chain", job_id)

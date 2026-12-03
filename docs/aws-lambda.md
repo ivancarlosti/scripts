@@ -89,7 +89,7 @@ Collection of Python Lambda functions for AWS infrastructure management, cost tr
 ### [`lambda_function_s3-to-backblaze.py`](../aws-lambda/lambda_function_s3-to-backblaze.py)
 **Purpose:** Mirrors every S3 bucket (with optional exclusions) to a **Backblaze B2** bucket through B2's S3-compatible API — as a **chunked, resumable job** with optional versioning/lifecycle hardening.
 
-**Why it is chunked:** a full account copy does not fit in Lambda's 15-minute limit, and the n8n AWS Lambda node aborts the HTTP request after 300 s (hard-coded axios timeout, not configurable). Each invocation therefore works for a bounded time budget, checkpoints its progress to S3 and re-invokes itself asynchronously (`InvocationType=Event`), returning to the caller in under a second with `"status": "running"`.
+**Why it is chunked:** a full account copy does not fit in Lambda's 15-minute limit, and the n8n AWS Lambda node aborts the `Invoke` request after **300 s** (`RequestResponse` mode, hard-coded axios timeout, not configurable). So the invocation that *starts* a job is a **kickoff**: it writes the checkpoint, re-invokes itself asynchronously (`InvocationType=Event`) and returns `{"status": "running"}` in well under a second — it copies nothing itself. Every chained async invocation then works for a bounded budget (`max_seconds`, default 720 s) and hands the rest to the next one. That is why the caller never sees `ECONNABORTED` at 300 s. See [Calling it from n8n](#calling-it-from-n8n).
 
 #### Recursion config (required)
 
@@ -132,6 +132,7 @@ and the `_backup-state/` checkpoint makes a restarted job cheap.
 | `MAX_INVOCATIONS = 40` (code) | the job stops as `stalled` / `stop_reason: max_invocations` after 40 invocations — ≈8 h at the default budget |
 | `RecursiveInvocationException` (code) | if the config is ever set back to `Terminate`, the job stops as `stalled` / `recursive_loop_blocked` instead of failing, and the log line carries the command that fixes it |
 | `no_progress` (code) | an invocation that neither copies nor skips anything ends the chain |
+| `MAX_REQUEUES = 3` (code) | an object that cannot be transferred inside one invocation budget is handed to the next invocation twice more, then recorded as a failure (and **aborted**, never left as orphaned parts) so the job can still finish |
 | `notify_url` | every stopped job is POSTed the `stalled` result, so a truncated backup is never silent |
 | resume | an external re-invocation of a stopped job resets the chain counter (`resumed_at`), so the cap is not permanent for that `job_id` |
 
@@ -140,6 +141,35 @@ and the `_backup-state/` checkpoint makes a restarted job cheap.
 >
 > With `Allow` in place, `RecursiveInvocationsDropped` stops being emitted: alarm on `Errors`
 > and on the `job ... stopped:` log line instead of on that metric.
+
+#### Calling it from n8n
+
+The AWS Lambda node (`n8n-nodes-base.awsLambda`) defaults to **Invocation Type = `RequestResponse`**
+and waits for the function to return; its HTTP client gives up after **300 000 ms** whatever the
+function timeout is. That is exactly the `ECONNABORTED` / `timeout of 300000ms exceeded` error this
+function used to produce: an invocation used to spend its whole 720 s budget before answering.
+
+With the kickoff behaviour, `RequestResponse` is safe again — the answer arrives in milliseconds:
+
+| Setting | Value | Why |
+|---------|-------|-----|
+| **Invocation Type** | `RequestResponse` (default) | the kickoff returns immediately; you also get the `job_id` and the checkpoint location back |
+| **Invocation Type** (alternative) | `Event` ("Continue Workflow") | fire-and-forget; the node returns `Accepted` with no body, so use `notify_url` to learn the outcome |
+| **Retry On Fail** | **disable**, or set *Max Tries* to 1 and add an explicit `Wait` + re-invoke | each retry without a stable `job_id` starts **another** job: two chains then copy the same account concurrently |
+| **Job ID** (custom payload) | `{{ $now.toFormat('yyyyMMdd') }}-daily` | makes the run idempotent — a retry of the same execution resumes the existing job instead of starting a new one |
+| **Timeout** (node) | leave at the 300 s default | the function answers long before that |
+
+`job_id` is validated (`A-Z a-z 0-9 . _ -`, max 80 chars) because it becomes part of the checkpoint
+key `s3://<state_bucket>/_backup-state/<job_id>.json`. Send the **same** `job_id` on every retry of
+the same run: the second call finds the checkpoint, sees `done: true` and only re-reports the result
+(`"status": "completed"`), re-uploading nothing.
+
+Two payload flags control the synchronous path, mainly for tests and tiny accounts:
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `sync_start` | `false` | `true` copies inside the caller's own invocation (bounded by `sync_seconds`) instead of handing off — the first call answers with the final result |
+| `sync_seconds` | `240` | Cap for `sync_start`; keep it comfortably below the caller's 300 s timeout |
 
 #### Event payload
 
@@ -152,9 +182,12 @@ and the `_backup-state/` checkpoint makes a restarted job cheap.
 | `state_bucket` | ✅ | S3 bucket **in the same account** holding the job checkpoints |
 | `exclude_buckets` | — | S3 bucket names to skip (the `state_bucket` is always skipped) |
 | `dest_prefix` | — | Optional key prefix on the destination |
-| `max_seconds` | — | Time budget per invocation, default `720` (12 min) |
+| `max_seconds` | — | Time budget per **chained** invocation, default `720` (12 min); the function timeout must exceed it |
+| `verify` | — | `size` (default) skips when the size matches; `etag` also compares the MD5 when both sides expose a single-part ETag, so a same-size rewrite is copied again |
+| `sync_start` | — | `true` copies **inside the caller's invocation**, capped by `sync_seconds` — see [Calling it from n8n](#calling-it-from-n8n) |
+| `sync_seconds` | — | Cap for `sync_start`, default `240` (must stay below the caller's 300 s timeout) |
 | `notify_url` | — | Optional webhook (n8n) POSTed with the final result |
-| `job_id` | — | Set by the function itself on self-invocation; sending the `job_id` of a finished job only re-reports it |
+| `job_id` | — | Optional **stable** id, e.g. `20261202-daily`; generated by the function when omitted and kept when supplied, so a retried execution resumes the same job. Sending the `job_id` of a finished job only re-reports it |
 | `hardening` | — | Optional bucket settings reconciliation — see below |
 
 ```json
@@ -167,6 +200,8 @@ and the `_backup-state/` checkpoint makes a restarted job cheap.
   "exclude_buckets": ["temp-bucket"],
   "dest_prefix": "aws/",
   "max_seconds": 720,
+  "verify": "size",
+  "job_id": "20261202-daily",
   "notify_url": "https://n8n.example.com/webhook/backup-done",
   "hardening": {
     "enabled": true,
@@ -177,14 +212,37 @@ and the `_backup-state/` checkpoint makes a restarted job cheap.
 }
 ```
 
+#### Backblaze application key
+
+The destination is reached through B2's **S3-compatible API**, so the application key needs these B2
+*capabilities* (they are **not** IAM permissions, and no AWS policy change is involved):
+
+| Capability | Needed for |
+|------------|-----------|
+| `listFiles` | listing `s3://<dest_bucket>/<dest_prefix><source-bucket>/` to build the index of existing copies (the normal path) |
+| `readFiles` | `HeadObject` / `GetObject`, i.e. only the fallback used when the destination holds more than 250 000 keys under that prefix or the listing does not fit in the budget |
+| `writeFiles` | `PutObject` and the multipart uploads |
+
+A key restricted to **several buckets** must also allow at least the prefix being listed
+(`dest_prefix` plus every source bucket name); otherwise the destination listing is denied. Sanity
+check with the same key from a workstation:
+
+```bash
+aws s3 ls --endpoint-url https://s3.us-west-004.backblazeb2.com s3://my-backup/aws/
+```
+
+If the listing *is* denied, the function logs `cannot list … on B2` and degrades to one
+`HeadObject` per key (slower, same result). If the key cannot read either, every key lands in
+`failures_sample` and the job reports `ok: false` instead of stalling silently.
+
 #### What a job does
 
 1. Enumerates all buckets once (skipping `exclude_buckets` and `state_bucket`) and writes the work queue to `s3://<state_bucket>/_backup-state/<job_id>.json`.
-2. Runs the optional **hardening** pass before copying anything, so new buckets are protected before the first byte is copied.
-3. Lists each bucket with `ListObjectsV2` (1 000 keys per page) and copies to `{dest_prefix}{source-bucket}/{key}` — **no timestamp folder**, so the destination layout is stable and re-runs are incremental.
-4. Skips objects already on B2 with the same key **and the same size** (counted as `skipped`).
+2. Runs the optional **hardening** pass before copying anything, so new buckets are protected before the first byte is copied. Hardening and copying share **one** deadline, so the invocation cannot run for `max_seconds` on each of them.
+3. Lists each source bucket with `ListObjectsV2` (1 000 keys per page) and copies to `{dest_prefix}{source-bucket}/{key}` — **no timestamp folder**, so the destination layout is stable and re-runs are incremental.
+4. Filters each page against the **destination index**: the matching prefix is listed on B2 once per invocation and bucket (`ListObjectsV2`, 1 000 keys per call, capped at 250 000 keys) and every key already present with the same size is dropped from the page and counted as `skipped`. This replaces one `HeadObject` per key, so 100 000 unchanged objects cost ~100 `listFiles` calls instead of 100 000 of them — and B2 bills listing as Class A (cheap) instead of Class B. With `"verify": "etag"` the MD5 is compared too, so a same-size object whose content changed is copied again; multipart ETags (`…-3`) are not comparable across S3/B2 and fall back to the size check.
 5. Copies objects **≥ 32 MB** with a multipart upload fed by 64 MB ranged GETs: memory stays flat and objects above `put_object`'s 5 GB limit are supported. Failed multipart uploads are aborted, never left as orphaned parts.
-6. Checkpoints after every listing page and every 50 objects; when the budget runs out it self-invokes and resumes from the checkpoint (no re-listing, no re-`HEAD` of already-processed keys).
+6. Checkpoints after every listing page and every 50 objects. When the budget runs out — or runs out **inside** a multipart upload, which is then aborted and re-queued — it self-invokes and resumes from the checkpoint (no re-listing, no re-`HEAD` of already-processed keys).
 7. Records per-object failures (up to 200; the response keeps the first 5) and **never aborts the whole job** for one bad object — a new job retries them.
 8. Stops the chain with `"status": "stalled"` instead of looping forever, and says why in `stop_reason`: `no_progress` (an invocation copied and skipped nothing), `max_invocations` (the 40-invocation cap) or `recursive_loop_blocked` (AWS refused the self-invocation).
 
@@ -218,7 +276,11 @@ Lifecycle defaults (override any key inside `lifecycle`): `rule_id` `cleanup-old
 
 #### Return value
 
-Every invocation returns quickly; the real work continues asynchronously.
+Every invocation returns quickly — the kickoff in milliseconds, the chained ones when their budget is spent — and the real work continues asynchronously.
+
+- The **first** call of a new job answers `"status": "running"` (it only writes the checkpoint and
+  hands off), unless `"sync_start": true` is set. Use `notify_url`, or read the checkpoint
+  `s3://<state_bucket>/_backup-state/<job_id>.json`, to learn the outcome.
 
 ```json
 {
@@ -249,7 +311,7 @@ Every invocation returns quickly; the real work continues asynchronously.
 | Setting | Value |
 |---------|-------|
 | **Timeout** | **15 minutes** — must be greater than `max_seconds` (the code keeps 15 s of headroom) |
-| **Memory** | 512 MB recommended (small objects are read fully; multipart buffers 64 MB per part) |
+| **Memory** | 512 MB recommended (small objects are read fully, multipart buffers 64 MB per part, and the destination index takes ~40 MB at its 250 000-key cap) |
 | **IAM policy** | [`lambda_policy_s3-to-backblaze.json`](../aws-lambda/lambda_policy_s3-to-backblaze.json) |
 
 ---
@@ -288,6 +350,7 @@ To invoke Lambda functions from external services (e.g., n8n), create an IAM use
 - **Counting:** SKU map is hardcoded; unrecognized instance types are labeled `UNIDENTIFIED`.
 - **S3 → B2:** The backup role needs `lambda:InvokeFunction` on itself (self-continuation) and the function timeout must exceed `max_seconds`. Writes to the AWS account are limited to `s3:PutObject` under `*/_backup-state/*`; B2 writes are authorised by the B2 application key, not by this policy. `s3:GetObjectVersion` is granted but not used by the current code path (it copies the latest version of each key) — remove it if you prefer a tighter policy. `lambda:InvokeFunction` is scoped to `arn:aws:lambda:*:*:function:s3-to-backblaze` (append `:*` if you ever invoke a qualified version or alias).
 - **S3 → B2 recursion:** because the function invokes itself, it must be deployed with `RecursiveLoop=Allow` — otherwise AWS drops the chain after ~16 invocations (≈3.2 h at the default budget) and the account gets a "recursive loop" alert. `MAX_INVOCATIONS = 40` in the code, not the platform, is what bounds the job: see [Recursion config](#recursion-config-required).
+- **S3 → B2 from n8n:** the node waits 300 s and then aborts, which is why the first call only kicks the job off and returns `{"status": "running"}`. Keep `RequestResponse` (it now answers in milliseconds), give the workflow a **stable `job_id`** (`{{ $now.toFormat('yyyyMMdd') }}-daily`) and disable *Retry On Fail*: a retry without a stable `job_id` starts a second job, and two chains then enumerate and copy the same account concurrently (the copies are idempotent, the wasted B2 transactions and the duplicate `invocations` are not). See [Calling it from n8n](#calling-it-from-n8n).
 - **S3 → B2 credentials:** the B2 keys travel in the event payload of every self-invocation (Lambda keeps the payload of asynchronous invocations while retrying) and are **never** written to the checkpoint. Use a dedicated B2 application key scoped to the destination bucket, rotate it periodically, and inject it from n8n credentials rather than hard-coding it in the workflow.
 
 ---
