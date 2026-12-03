@@ -1,1 +1,13 @@
+# [4.20.0](https://github.com/ivancarlosti/scripts/compare/v4.19.1...v4.20.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* **aws-lambda:** stop the n8n 300 s timeout on s3-to-backblaze and make incremental copies cheap ([74ca277](https://github.com/ivancarlosti/scripts/commit/74ca2776d3c744f6ea99a6fd48f5a66b1c600bb9))
+
+
+### Features
+
+* **aws-lambda:** bound s3-to-backblaze self-invocation chain with in-code guardrails ([dedb323](https://github.com/ivancarlosti/scripts/commit/dedb3236e579cf1d4ad630b7b6fc7de18fad0979))
+
 ## [4.19.1](https://github.com/ivancarlosti/scripts/compare/v4.19.0...v4.19.1) (2026-11-30)
