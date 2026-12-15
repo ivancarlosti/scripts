@@ -74,6 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/ivancarlosti/scripts/main/linux-scr
 |---------|----------------------------|
 | `php7.1-fpm` … `php8.1-fpm` (`phpX.Y-fpm` or `php-fpmX.Y` unit names) | End-of-life PHP branches: no upstream security fixes, and all of them are affected by the critical core RCEs CVE-2026-109618 / CVE-2026-109619 (CVSS 9.2) |
 | `memcached` | Cache not used by the application |
+| `motd-news` | Ubuntu "message of the day" news fetcher: its `motd-news.timer` is stopped and the static service is masked, so it stops trying to download news on login and no longer fails when offline |
 | `postfix` | Local mail transfer agent not required |
 | `proftpd` | FTP server replaced by SFTP |
 | `ufw` | Firewall managed elsewhere (e.g. cloud security groups) |
@@ -91,7 +92,7 @@ sudo bash disable-services.sh --help
 1. Resolves each branch in `PHP_VERSIONS` to the unit that actually exists (`phpX.Y-fpm.service`, else `php-fpmX.Y.service`); branches that are not installed are skipped.
 2. Refuses to stop a branch that nginx still references (`phpX.Y-fpm` found under `/etc/nginx` or `/home/*/conf`) unless `FORCE_PHP=1`, so a forgotten site is never taken down by accident.
 3. Runs `systemctl disable <unit> --now` (disables at boot **and** stops it immediately) and then `systemctl mask <unit>`, so package upgrades and `systemctl preset` cannot re-enable the pool.
-4. Repeats steps 1 and 3 for the remaining services in `SERVICES`, recording failures instead of aborting the run.
+4. Repeats steps 1 and 3 for the remaining services in `SERVICES`, recording failures instead of aborting the run. When the service is timer-driven (`<name>.timer` installed) the timer is disabled and stopped first, and a static unit (no `[Install]` section, e.g. `motd-news`) is masked after `disable --now`, because `disable` is a no-op for it and any trigger could start it again.
 5. Prints a `Disabled` / `Masked` / `Skipped` / `In use` / `Failed` summary and exits non-zero when something needs attention.
 6. Re-checks `pgrep -x php-fpmX.Y` after each pool is stopped and reports a survivor as `Failed: php-fpmX.Y still running`, so a master started outside that unit cannot look contained.
 
