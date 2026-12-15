@@ -1,3 +1,10 @@
+# [4.22.0](https://github.com/ivancarlosti/scripts/compare/v4.21.0...v4.22.0) (2026-12-15)
+
+
+### Features
+
+* **linux-scripts:** disable motd-news and handle timer-driven static units ([#5](https://github.com/ivancarlosti/scripts/issues/5)) ([f9d5100](https://github.com/ivancarlosti/scripts/commit/f9d5100cfbefcb999db33e28442b138117715b23))
+
 # [4.21.0](https://github.com/ivancarlosti/scripts/compare/v4.20.0...v4.21.0) (2026-12-03)
 
 
