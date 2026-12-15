@@ -134,7 +134,7 @@ Shell scripts for setting up and hardening Linux servers (Debian/Ubuntu).
 |---|--------|---------|
 | 1 | `server-prep.sh` | Refreshes packages, upgrades the system, and installs a baseline toolset (`curl`, `wget`, `sudo`, `cron`, `nano`, `fail2ban`) |
 | 2 | `redis-setup.sh` | Applies Redis-recommended kernel settings (`vm.overcommit_memory`, `net.ipv4.ip_nonlocal_bind`) |
-| 3 | `disable-services.sh` | Disables and stops unused services (outdated PHP-FPM, memcached, postfix, proftpd, ufw, varnish) |
+| 3 | `disable-services.sh` | Disables and stops unused services (outdated PHP-FPM, memcached, motd-news, postfix, proftpd, ufw, varnish) |
 | 4 | `cloudpanel-fix.sh` | Hardens nginx on CloudPanel |
 | 5 | `fail2ban-setup.sh` | Configures Fail2Ban — with optional Cloudflare firewall banning, or local-only when no credentials are passed — installs generated nginx/CloudPanel web jails that ban probes, failed logins, enumeration and known scanners, and adds an OpenVPN jail (all ports, TCP+UDP) when an OpenVPN server is detected |
 | 6 | `dashboard-domain.sh` | Points the CloudPanel admin panel at a custom domain, registers it with CloudPanel (Settings → "Domain Name" and its renewal cron) and has CloudPanel issue a Let's Encrypt certificate for it |

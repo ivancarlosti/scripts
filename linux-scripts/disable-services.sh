@@ -3,8 +3,11 @@
 # Disables and stops services that are not needed on a typical web/application
 # server, so they neither consume resources nor expose extra attack surface.
 # End-of-life PHP-FPM pools are additionally masked so package upgrades and
-# presets cannot start them again. Units that are not installed are skipped and
-# the run is verified afterwards, so the script is safe to re-run.
+# presets cannot start them again. A static service fired by a companion timer
+# (motd-news) has its timer stopped and is masked too, since "disable" alone is
+# a no-op for units without an [Install] section. Units that are not installed
+# are skipped and the run is verified afterwards, so the script is safe to
+# re-run.
 # "--status" prints the systemd unit, process list and nginx references of each
 # PHP branch without changing anything.
 set -euo pipefail
@@ -27,6 +30,7 @@ PHP_VERSIONS=(
 ########## Other services to disable and stop ##########
 SERVICES=(
     memcached
+    motd-news
     postfix
     proftpd
     ufw
@@ -266,16 +270,39 @@ done
 
 ########## Other services: disable + stop, skipping the ones not installed ##########
 for service in "${SERVICES[@]}"; do
-    if systemctl cat "${service}.service" > /dev/null 2>&1; then
-        echo "Disabling ${service}"
-        if sudo systemctl disable --now "${service}"; then
-            disabled+=("${service}")
-        else
-            failed+=("${service}")
-        fi
-    else
+    if ! systemctl cat "${service}.service" > /dev/null 2>&1; then
         skipped+=("${service}")
         echo "Skipping ${service} (not installed)"
+        continue
+    fi
+
+    ##### Stop the companion timer first when the unit is timer-driven #####
+    # motd-news is a static service fired by motd-news.timer, so disabling the
+    # service alone leaves the timer enabled and keeps triggering it.
+    if systemctl cat "${service}.timer" > /dev/null 2>&1; then
+        echo "Disabling ${service}.timer"
+        if sudo systemctl disable --now "${service}.timer"; then
+            disabled+=("${service}.timer")
+        else
+            failed+=("${service}.timer")
+        fi
+    fi
+
+    echo "Disabling ${service}"
+    if ! sudo systemctl disable --now "${service}"; then
+        failed+=("${service}")
+        continue
+    fi
+    disabled+=("${service}")
+
+    ##### Mask static units: they have no [Install] and stay startable #####
+    if [[ "$(systemctl is-enabled "${service}.service" 2>/dev/null || true)" == "static" ]]; then
+        if sudo systemctl mask "${service}.service"; then
+            masked+=("${service}")
+            sudo systemctl reset-failed "${service}.service" 2>/dev/null || true
+        else
+            failed+=("mask ${service}")
+        fi
     fi
 done
 
