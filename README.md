@@ -132,7 +132,7 @@ Shell scripts for setting up and hardening Linux servers (Debian/Ubuntu).
 
 | # | Script | Purpose |
 |---|--------|---------|
-| 1 | `server-prep.sh` | Refreshes packages, upgrades the system, and installs a baseline toolset (`curl`, `wget`, `sudo`, `cron`, `nano`, `fail2ban`) |
+| 1 | `server-prep.sh` | Refreshes packages, upgrades the system, installs a baseline toolset (`curl`, `wget`, `sudo`, `cron`, `nano`, `fail2ban`, `landscape-common`) and restores the login MOTD statistics plus the public IPv4 line |
 | 2 | `redis-setup.sh` | Applies Redis-recommended kernel settings (`vm.overcommit_memory`, `net.ipv4.ip_nonlocal_bind`) |
 | 3 | `disable-services.sh` | Disables and stops unused services (outdated PHP-FPM, memcached, motd-news, postfix, proftpd, ufw, varnish) |
 | 4 | `cloudpanel-fix.sh` | Hardens nginx on CloudPanel |
