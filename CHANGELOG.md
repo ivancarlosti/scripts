@@ -1,3 +1,10 @@
+# [4.23.0](https://github.com/ivancarlosti/scripts/compare/v4.22.0...v4.23.0) (2026-12-18)
+
+
+### Features
+
+* **linux-scripts:** restore login MOTD statistics and show public IPv4 ([#6](https://github.com/ivancarlosti/scripts/issues/6)) ([ab97e49](https://github.com/ivancarlosti/scripts/commit/ab97e4940ec263f26dc478642cba964095f3adbe))
+
 # [4.22.0](https://github.com/ivancarlosti/scripts/compare/v4.21.0...v4.22.0) (2026-12-15)
 
 
