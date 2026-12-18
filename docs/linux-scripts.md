@@ -32,14 +32,21 @@ curl -fsSL https://raw.githubusercontent.com/ivancarlosti/scripts/main/linux-scr
 **Workflow:**
 1. Refreshes the package index (`apt-get update`).
 2. Upgrades all installed packages (`apt-get -y upgrade`).
-3. Installs a baseline toolset: `curl`, `wget`, `sudo`, `cron`, `nano`, `fail2ban`.
-4. Runs with `DEBIAN_FRONTEND=noninteractive` so the upgrade never blocks on a prompt.
+3. Installs a baseline toolset: `curl`, `wget`, `sudo`, `cron`, `nano`, `fail2ban`, `landscape-common`.
+4. Recreates the `/etc/update-motd.d/50-landscape-sysinfo` symlink when missing, so the login shows the system statistics block (load, disk, memory, swap, processes, interface addresses). `landscape-common` only creates that symlink in its postinst (debconf answer "Cache sysinfo in /etc/motd"), and panel installers such as CloudPanel wipe `/etc/update-motd.d` down to their own banner. **Run this script after installing the panel** (or re-run it) so the block is not lost.
+5. Installs `/etc/update-motd.d/60-public-ip`, a MOTD entry that prints the public IPv4: it asks the AWS instance metadata service (IMDSv2, IMDSv1 fallback) for `public-ipv4` and falls back to `checkip.amazonaws.com` on hosts without metadata. `landscape-sysinfo` itself only reports the address bound to the interface, which is private on AWS.
+6. Removes the landscape sysinfo cache (`/var/lib/landscape/landscape-sysinfo.cache`) so the next login renders fresh values.
+7. Runs with `DEBIAN_FRONTEND=noninteractive` so the upgrade never blocks on a prompt.
 
 **Configuration variables (edit inline):**
 
 | Variable | Purpose |
 |----------|---------|
 | `PACKAGES` | Array of packages installed on every host |
+| `LANDSCAPE_WRAPPER` | Path to the landscape sysinfo wrapper (default: `/usr/share/landscape/landscape-sysinfo.wrapper`) |
+| `MOTD_DIR` | Path to the update-motd.d directory (default: `/etc/update-motd.d`) |
+
+**Preview the MOTD without logging out:** `run-parts /etc/update-motd.d`
 
 ---
 
