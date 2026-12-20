@@ -1,3 +1,10 @@
+# [4.24.0](https://github.com/ivancarlosti/scripts/compare/v4.23.0...v4.24.0) (2026-12-20)
+
+
+### Features
+
+* **linux-scripts:** make the login MOTD load-proof and provider-agnostic ([#7](https://github.com/ivancarlosti/scripts/issues/7)) ([6cabea5](https://github.com/ivancarlosti/scripts/commit/6cabea5ff94ebdfc2da858e72c3a7ee4e2d44252))
+
 # [4.23.0](https://github.com/ivancarlosti/scripts/compare/v4.22.0...v4.23.0) (2026-12-18)
 
 
